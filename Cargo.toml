@@ -10,9 +10,9 @@ repository = "https://github.com/arkavo-org/tdf-iroh-s3"
 [dependencies]
 # Iroh networking and blobs
 # aws-lc-rs, not iroh's default ring: the endpoint takes pq_tls::provider().
-iroh = { version = "1.4.1", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
-iroh-blobs = "0.104.1"
-irpc = "0.17"
+iroh = { version = "1.6.0", default-features = false, features = ["metrics", "fast-apple-datapath", "portmapper", "tls-aws-lc-rs"] }
+iroh-blobs = "0.105.0"
+irpc = "1.0"
 
 # OpenTDF validation
 opentdf = { version = "0.16.0", default-features = false }
@@ -47,7 +47,7 @@ thiserror = "2"
 # Misc
 bytes = "1"
 hex = "0.4"
-iroh-base = "1.4.1"
+iroh-base = "1.6.0"
 
 # HTTP tag API (catalog discovery)
 axum = "0.8"
