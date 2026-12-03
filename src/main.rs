@@ -257,8 +257,11 @@ async fn main() -> Result<()> {
 
     // reqwest pulls in ring and axum-server pulls in aws-lc-rs; with both
     // compiled in, rustls needs the process default chosen explicitly. This
-    // one leads with ML-KEM-1024 (pq_tls), and reqwest uses it instead of ring.
-    let _ = tdf_iroh_s3::pq_tls::provider().install_default();
+    // one is for outbound clients (reqwest, the AWS SDK): post-quantum, with
+    // the X25519MLKEM768 hybrid first so third-party servers don't answer
+    // with a HelloRetryRequest (pq_tls). The listener and the iroh endpoint
+    // keep ML-KEM-1024 first.
+    let _ = tdf_iroh_s3::pq_tls::client_default_provider().install_default();
 
     let config = Config::from_file(&cli.config)?;
     info!("Config loaded from {:?}", cli.config);
