@@ -146,7 +146,12 @@ impl Staging {
             }
         };
         keep.extend(lock(&self.pending).keys().copied());
-        let doomed = stored.iter().filter(|h| !keep.contains(*h)).count();
+        // The listing always starts with the empty hash (iroh-blobs 0.105),
+        // which the store answers without storing, so it is never doomed.
+        let doomed = stored
+            .iter()
+            .filter(|h| **h != Hash::EMPTY && !keep.contains(*h))
+            .count();
         if doomed == 0 {
             return None;
         }
