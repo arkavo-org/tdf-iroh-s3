@@ -79,7 +79,10 @@ impl TdfIrohNode {
         };
         staging.attach(store.clone().into());
 
-        let mut builder = Endpoint::builder(presets::N0);
+        // ML-KEM-1024 first for the QUIC handshake and the relay and DNS
+        // connections (pq_tls).
+        let mut builder = Endpoint::builder(presets::N0)
+            .crypto_provider(std::sync::Arc::new(crate::pq_tls::provider()));
         if !config.iroh.secret_key_param.is_empty() {
             let secret_key =
                 secret_key::load_or_create(&config.iroh.secret_key_param, &config.s3.region)

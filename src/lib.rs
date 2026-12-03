@@ -15,6 +15,7 @@ pub mod node;
 pub mod node_api;
 pub mod object_store;
 pub mod ownership;
+pub mod pq_tls;
 pub mod publish_decision;
 pub mod s3_serve;
 pub mod secret_key;
