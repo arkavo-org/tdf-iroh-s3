@@ -76,7 +76,10 @@ impl IrohTestClient {
     /// session names.
     pub async fn with_secret_key(secret_key: Option<SecretKey>) -> Result<Self> {
         let store = MemStore::new();
-        let mut builder = Endpoint::builder(presets::N0);
+        // ML-KEM-1024 first for the QUIC handshake and the relay and DNS
+        // connections (pq_tls).
+        let mut builder = Endpoint::builder(presets::N0)
+            .crypto_provider(std::sync::Arc::new(crate::pq_tls::provider()));
         if let Some(key) = secret_key {
             builder = builder.secret_key(key);
         }
