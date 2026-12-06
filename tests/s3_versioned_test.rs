@@ -406,7 +406,12 @@ async fn the_deletion_lease_takes_turns() {
         };
         assert_eq!(held.holder, "a");
 
-        let Taken::Leased(taker) = Leased::acquire(d, "d", "release-owner", at(t0 + LEASE_SECS))
+        let d_now = Arc::new(std::sync::atomic::AtomicI64::new(t0 + LEASE_SECS));
+        let d_clock: Clock = {
+            let d_now = d_now.clone();
+            Arc::new(move || d_now.load(std::sync::atomic::Ordering::SeqCst))
+        };
+        let Taken::Leased(taker) = Leased::acquire(d, "d", "release-owner", d_clock)
             .await
             .unwrap()
         else {
@@ -420,6 +425,22 @@ async fn the_deletion_lease_takes_turns() {
             .unwrap()
             .expect("d's lease stays");
         assert!(String::from_utf8_lossy(&lease).contains("\"holder\":\"d\""));
+
+        // A write past the half-life renews d's lease: one version, a
+        // later expiry.
+        d_now.fetch_add(LEASE_SECS / 2 + 1, std::sync::atomic::Ordering::SeqCst);
+        let written = "deletion-requests/renewal-probe";
+        taker.put(written, body("x")).await.unwrap();
+        let renewed = s3.list_versions(LOCK).await.unwrap();
+        assert_eq!(renewed.len(), 1, "{renewed:?}");
+        let (lease, _) = s3.get_versioned(LOCK).await.unwrap().expect("renewed");
+        let expires = t0 + 2 * LEASE_SECS + LEASE_SECS / 2 + 1;
+        assert!(
+            String::from_utf8_lossy(&lease).contains(&format!("\"expiresAt\":{expires}")),
+            "{}",
+            String::from_utf8_lossy(&lease)
+        );
+        s3.delete_all_versions(written).await.unwrap();
         taker.release().await.unwrap();
         assert!(s3.list_versions(LOCK).await.unwrap().is_empty());
     })

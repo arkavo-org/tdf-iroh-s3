@@ -309,8 +309,8 @@ An `<item>` is `recording <hash>`, `subject <sub>` or `envelope <hash>`; a `<req
 **Running it.**
 
 - **One deletion run at a time, enforced.** `sweep-deletions --delete`, `request-deletion` and `release-owner` each take a lease, the object `deletion-requests/lock`, before they write, and delete it when they finish. While another run holds it, the command exits 1 with `another deletion run holds deletion-requests/lock: <command> by <host> pid <pid>, taken at <unix>, expires at <unix>; try again once it's done`, having written nothing.
-  - A lease lasts an hour. A run that dies leaves its lease, and the first command after it expires takes it over (logged as `Taking over an expired deletion lease`).
-  - Every write and delete a leased run makes first checks that the lease is still its own and unexpired. A run that outlives its hour stops before its next write: `the deletion lease expired` or `is no longer this run's`.
+  - A lease lasts an hour from its last renewal. A write in its second half renews it first, so a long run keeps it while it keeps writing. A run that dies leaves its lease, and the first command after it expires takes it over (logged as `Taking over an expired deletion lease`).
+  - Every write and delete a leased run makes first checks that the lease is still its own and unexpired. A run that went an hour without writing stops before its next write: `the deletion lease expired` or `is no longer this run's`.
   - A dry run takes no lease and can run at any time.
   - An unreadable lock object is refused, not taken over: delete it by hand (every version), once no deletion run is going.
   - The operator credential needs `s3:DeleteObjectVersion` on `deletion-requests/lock`, to release its lease.

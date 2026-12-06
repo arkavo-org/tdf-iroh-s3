@@ -13,7 +13,9 @@
 //! two takers can't both win, and a release never deletes a taker's lease.
 //! Every write a leased run makes first checks that the lease is still its
 //! own and unexpired ([`Leased`]), so a run that outlives its lease stops
-//! before its next write.
+//! before its next write. A write past the lease's half-life renews it
+//! first, so a long run keeps it while it keeps writing; only a run that
+//! stopped writing (or died) lets it expire.
 
 use anyhow::Context;
 use bytes::Bytes;
@@ -28,8 +30,9 @@ use crate::object_store::{ObjectInfo, ObjectStore, VersionInfo};
 /// commands write; no listing of the requests reads it.
 pub const LOCK: &str = "deletion-requests/lock";
 
-/// How long a lease lasts: far longer than a run takes, so only a run that
-/// died leaves one to take over.
+/// How long a lease lasts from its last renewal: a write in its second
+/// half renews it ([`Leased`]), so only a run that died, or went this long
+/// without writing, leaves one to take over.
 pub const LEASE_SECS: i64 = 3600;
 
 /// How many times [`Leased::acquire`] creates the lock, taking over an
@@ -68,12 +71,37 @@ pub enum Taken<O> {
 }
 
 /// A store whose every write first checks that this run still holds the
-/// lease. Reads pass straight through.
+/// lease, renewing it past its half-life. Reads pass straight through.
 pub struct Leased<O> {
     inner: O,
-    version_id: String,
-    expires_at: i64,
+    held: tokio::sync::Mutex<Held>,
     clock: Clock,
+}
+
+/// The lease as this run holds it.
+struct Held {
+    /// The current version's record.
+    record: LeaseRecord,
+    /// The current version.
+    version_id: String,
+    /// Every version this run wrote and hasn't deleted, the current one
+    /// last: a renewal that couldn't delete the version it replaced leaves
+    /// it here, for [`Leased::release`].
+    own: Vec<String>,
+}
+
+impl<O> Leased<O> {
+    fn new(inner: O, record: LeaseRecord, version_id: String, clock: Clock) -> Self {
+        Self {
+            inner,
+            held: tokio::sync::Mutex::new(Held {
+                record,
+                own: vec![version_id.clone()],
+                version_id,
+            }),
+            clock,
+        }
+    }
 }
 
 impl<O: ObjectStore> Leased<O> {
@@ -98,12 +126,7 @@ impl<O: ObjectStore> Leased<O> {
                 .await
                 .with_context(|| format!("taking {LOCK} failed"))?
             {
-                return Ok(Taken::Leased(Leased {
-                    inner,
-                    version_id,
-                    expires_at: record.expires_at,
-                    clock,
-                }));
+                return Ok(Taken::Leased(Leased::new(inner, record, version_id, clock)));
             }
             let Some((body, version_id)) = inner
                 .get_versioned(LOCK)
@@ -116,6 +139,11 @@ impl<O: ObjectStore> Leased<O> {
             let held: LeaseRecord = object_from_slice(&body).with_context(|| {
                 format!("{LOCK} unreadable: once no deletion run is going, delete it by hand")
             })?;
+            if held == record {
+                // This attempt's own create: it was written, but its answer
+                // was lost and the client's retry got the 412.
+                return Ok(Taken::Leased(Leased::new(inner, record, version_id, clock)));
+            }
             if held.expires_at > clock() {
                 return Ok(Taken::Busy(held));
             }
@@ -128,20 +156,24 @@ impl<O: ObjectStore> Leased<O> {
         anyhow::bail!("{LOCK} changed hands {ATTEMPTS} times while being taken: try again")
     }
 
-    /// Give the lease back: delete exactly its version. One taken over
-    /// since is left alone.
+    /// Give the lease back: delete exactly the versions this run wrote.
+    /// One taken over since is left alone.
     pub async fn release(self) -> anyhow::Result<()> {
+        let held = self.held.into_inner();
         self.inner
-            .delete_versions(LOCK, &[self.version_id])
+            .delete_versions(LOCK, &held.own)
             .await
             .with_context(|| format!("releasing {LOCK} failed"))?;
         Ok(())
     }
 
-    /// `Ok` while the lease is this run's and unexpired.
+    /// `Ok` while the lease is this run's and unexpired; past its
+    /// half-life, renewed first. Checks run one at a time.
     async fn check(&self) -> anyhow::Result<()> {
+        let mut held = self.held.lock().await;
+        let now = (self.clock)();
         anyhow::ensure!(
-            (self.clock)() < self.expires_at,
+            now < held.record.expires_at,
             "the deletion lease expired: stopped before the next write"
         );
         match self
@@ -150,11 +182,58 @@ impl<O: ObjectStore> Leased<O> {
             .await
             .with_context(|| format!("reading {LOCK} failed"))?
         {
-            Some((_, id)) if id == self.version_id => Ok(()),
+            Some((_, id)) if id == held.version_id => {}
             _ => anyhow::bail!(
                 "the deletion lease is no longer this run's: stopped before the next write"
             ),
         }
+        if held.record.expires_at - now <= LEASE_SECS / 2 {
+            self.renew(&mut held, now).await?;
+        }
+        Ok(())
+    }
+
+    /// Write the record again with a fresh expiry, as a new version, then
+    /// delete the one it replaced. Called only while the lease is this
+    /// run's and unexpired, so no other run writes the lock meanwhile:
+    /// a taker deletes only an expired lease, and a run that finds it held
+    /// leaves it. The read after the write confirms it.
+    async fn renew(&self, held: &mut Held, now: i64) -> anyhow::Result<()> {
+        let record = LeaseRecord {
+            expires_at: now + LEASE_SECS,
+            ..held.record.clone()
+        };
+        let body = Bytes::from(serde_json::to_vec(&record)?);
+        self.inner
+            .put(LOCK, body.clone())
+            .await
+            .with_context(|| format!("renewing {LOCK} failed"))?;
+        let version_id = match self
+            .inner
+            .get_versioned(LOCK)
+            .await
+            .with_context(|| format!("reading {LOCK} failed"))?
+        {
+            Some((read, id)) if read == body => id,
+            _ => anyhow::bail!(
+                "the deletion lease is no longer this run's: stopped before the next write"
+            ),
+        };
+        let replaced = std::mem::replace(&mut held.version_id, version_id.clone());
+        held.record = record;
+        held.own.push(version_id);
+        match self
+            .inner
+            .delete_versions(LOCK, std::slice::from_ref(&replaced))
+            .await
+        {
+            Ok(_) => held.own.retain(|id| *id != replaced),
+            // Left for the release: noncurrent, it holds nothing meanwhile.
+            Err(e) => {
+                warn!(error = %format!("{e:#}"), "Deleting the renewed lease's old version failed")
+            }
+        }
+        Ok(())
     }
 }
 
@@ -434,6 +513,105 @@ mod tests {
                     .is_none(),
             "nothing written once the lease was lost"
         );
+    }
+
+    /// A long run keeps its lease while it writes: a write past the
+    /// half-life renews it, and the release still leaves nothing.
+    #[tokio::test]
+    async fn a_long_run_renews_its_lease() {
+        let w = World::new();
+        let a = w.leased("a").await;
+        for _ in 0..4 {
+            w.advance(LEASE_SECS / 2 + 1);
+            a.put("deletion-requests/subjects/u1", Bytes::from_static(b"{}"))
+                .await
+                .unwrap();
+            assert_eq!(w.versions().await, 1, "the replaced version is deleted");
+        }
+        let held = w.busy("b").await;
+        assert_eq!((held.holder.as_str(), held.acquired_at), ("a", T0));
+        assert_eq!(held.expires_at, w.now.load(SeqCst) + LEASE_SECS);
+        a.release().await.unwrap();
+        assert_eq!(w.versions().await, 0);
+    }
+
+    /// A renewal that can't delete the version it replaced leaves it to
+    /// the release.
+    #[tokio::test]
+    async fn a_release_deletes_a_version_a_renewal_left() {
+        use crate::object_store::mem::Op;
+        let w = World::new();
+        let a = w.leased("a").await;
+        w.advance(LEASE_SECS / 2);
+        w.store.fail_on(LOCK, Op::Delete);
+        a.put("deletion-requests/subjects/u1", Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+        assert_eq!(w.versions().await, 2);
+        a.release().await.unwrap();
+        assert_eq!(w.versions().await, 0);
+    }
+
+    /// The client retried a create that had won, and the retry got the 412:
+    /// the lease read back is this attempt's own, not another run's.
+    #[tokio::test]
+    async fn a_create_whose_answer_was_lost_is_kept() {
+        struct LostAnswer(Arc<MemObjects>);
+        impl ObjectStore for LostAnswer {
+            async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectInfo>> {
+                self.0.list(prefix).await
+            }
+            async fn list_versions(&self, prefix: &str) -> anyhow::Result<Vec<VersionInfo>> {
+                self.0.list_versions(prefix).await
+            }
+            async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+                self.0.get(key).await
+            }
+            async fn get_versioned(&self, key: &str) -> anyhow::Result<Option<(Bytes, String)>> {
+                self.0.get_versioned(key).await
+            }
+            async fn head_owner(&self, key: &str) -> anyhow::Result<Option<Option<String>>> {
+                self.0.head_owner(key).await
+            }
+            async fn put(&self, key: &str, body: Bytes) -> anyhow::Result<()> {
+                self.0.put(key, body).await
+            }
+            async fn create(&self, key: &str, body: Bytes) -> anyhow::Result<bool> {
+                self.0.create(key, body).await
+            }
+            async fn create_versioned(
+                &self,
+                key: &str,
+                body: Bytes,
+            ) -> anyhow::Result<Option<String>> {
+                // Written, then the retry's 412.
+                self.0.create_versioned(key, body).await?;
+                Ok(None)
+            }
+            async fn delete_all_versions(&self, key: &str) -> anyhow::Result<usize> {
+                self.0.delete_all_versions(key).await
+            }
+            async fn delete_versions(
+                &self,
+                key: &str,
+                version_ids: &[String],
+            ) -> anyhow::Result<usize> {
+                self.0.delete_versions(key, version_ids).await
+            }
+        }
+        let w = World::new();
+        let taken = Leased::acquire(LostAnswer(w.store.clone()), "a", "release-owner", w.clock())
+            .await
+            .unwrap();
+        let Taken::Leased(a) = taken else {
+            panic!("busy against its own lease");
+        };
+        a.put("deletion-requests/subjects/u1", Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+        assert_eq!(w.busy("b").await.holder, "a");
+        a.release().await.unwrap();
+        assert_eq!(w.versions().await, 0);
     }
 
     #[tokio::test]
