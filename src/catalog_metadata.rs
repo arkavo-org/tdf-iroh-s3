@@ -181,12 +181,26 @@ fn collect_fqns(policy: &AttributePolicy, out: &mut Vec<String>) {
 }
 
 /// The envelope's one attribute, when `envelope` (its manifest) is a catalog
-/// of `sub`: type [`CATALOG_MIME_TYPE`], a policy of only `uuid` (non-empty)
-/// and `body`, no `dissem`, and `body.dataAttributes` exactly one element
-/// whose `attribute` is a campaign value or `sub`'s creator value, byte for
-/// byte. Either way an attribute the platform grants someone: a value it
-/// never grants would make a catalog nobody can open.
+/// of `sub` by this node's own rule (`[publishing] catalog_decisions =
+/// "local"`): [`envelope_attribute`], and that attribute is a campaign value
+/// or `sub`'s creator value ([`locally_allowed`]).
 pub fn check_envelope(envelope: &ManifestPolicy, sub: &str) -> Result<String, EnvelopeRefusal> {
+    let fqn = envelope_attribute(envelope)?;
+    if locally_allowed(&fqn, sub) {
+        Ok(fqn)
+    } else {
+        Err(EnvelopeRefusal::Policy)
+    }
+}
+
+/// The envelope's one attribute, when `envelope` (its manifest) has a
+/// catalog's shape: type [`CATALOG_MIME_TYPE`], a policy of only `uuid`
+/// (non-empty) and `body`, no `dissem`, and `body.dataAttributes` exactly
+/// one element whose `attribute` is an attribute value FQN
+/// ([`is_value_fqn`]). Which attribute a publisher may use is decided
+/// apart: by this node ([`locally_allowed`]) or by the platform
+/// (opentdf-platform#78).
+pub fn envelope_attribute(envelope: &ManifestPolicy) -> Result<String, EnvelopeRefusal> {
     if envelope.mime_type.as_deref() != Some(CATALOG_MIME_TYPE) {
         return Err(EnvelopeRefusal::NotCatalog);
     }
@@ -205,15 +219,45 @@ pub fn check_envelope(envelope: &ManifestPolicy, sub: &str) -> Result<String, En
         Some([one]) => one.get("attribute").and_then(Value::as_str),
         _ => None,
     };
-    let campaign = |f: &str| {
-        f.strip_prefix(CAMPAIGN_FQN_PREFIX)
-            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let creator = |f: &str| f.strip_prefix(CREATOR_FQN_PREFIX) == Some(sub) && is_lower_uuid(sub);
     match fqn {
-        Some(f) if campaign(f) || creator(f) => Ok(f.to_string()),
+        Some(f) if is_value_fqn(f) => Ok(f.to_string()),
         _ => Err(EnvelopeRefusal::Policy),
     }
+}
+
+/// This node's own rule for a catalog's attribute: a campaign value (digits
+/// only: the platform's Patreon entity resolution grants no other) or
+/// `sub`'s creator value, byte for byte. Either way an attribute the
+/// platform grants someone: a value it never grants would make a catalog
+/// nobody can open.
+pub fn locally_allowed(fqn: &str, sub: &str) -> bool {
+    let campaign = fqn
+        .strip_prefix(CAMPAIGN_FQN_PREFIX)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    let creator = fqn.strip_prefix(CREATOR_FQN_PREFIX) == Some(sub) && is_lower_uuid(sub);
+    campaign || creator
+}
+
+/// The longest attribute FQN an envelope may carry.
+const MAX_FQN_BYTES: usize = 512;
+
+/// `https://<namespace>/attr/<name>/value/<value>`: each part non-empty and
+/// without `/`, nothing but printable ASCII other than space, at most
+/// [`MAX_FQN_BYTES`]. What the decision service is asked about, so nothing
+/// it could read another way.
+pub fn is_value_fqn(fqn: &str) -> bool {
+    if fqn.len() > MAX_FQN_BYTES || !fqn.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
+    let Some(rest) = fqn.strip_prefix("https://") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    matches!(
+        parts.as_slice(),
+        [namespace, "attr", name, "value", value]
+            if !namespace.is_empty() && !name.is_empty() && !value.is_empty()
+    )
 }
 
 /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in lowercase hex.
@@ -514,6 +558,52 @@ mod tests {
             let mut p = envelope_policy(CAMPAIGN);
             p["uuid"] = id.clone();
             assert_eq!(envelope(p), Err(EnvelopeRefusal::NoPolicyId), "{id}");
+        }
+    }
+
+    /// [`envelope_attribute`] of an envelope under `fqn`: its shape only.
+    fn shaped(fqn: &str) -> Result<String, EnvelopeRefusal> {
+        envelope_attribute(
+            &read_manifest(&envelope_manifest(envelope_policy(fqn), &[KAS])).unwrap(),
+        )
+    }
+
+    #[test]
+    fn any_one_attribute_value_has_an_envelopes_shape() {
+        let purchase = format!("https://arkavo.net/attr/purchase/value/{SUB}");
+        let creator = format!("{CREATOR_FQN_PREFIX}someone-else");
+        for fqn in [
+            CAMPAIGN,
+            purchase.as_str(),
+            creator.as_str(),
+            "https://example.com/attr/a/value/b",
+            "https://PATREON.arkavo.com/attr/tier/value/12345678",
+        ] {
+            assert_eq!(shaped(fqn), Ok(fqn.to_string()), "{fqn}");
+        }
+        // The purchase value isn't this node's to allow: the platform decides.
+        assert!(!locally_allowed(&purchase, SUB));
+        let long = format!(
+            "https://example.com/attr/a/value/{}",
+            "v".repeat(MAX_FQN_BYTES)
+        );
+        for fqn in [
+            "",
+            "a",
+            "http://example.com/attr/a/value/b",
+            "https://example.com/attr/a",
+            "https://example.com/attr/a/value/",
+            "https://example.com/attr//value/b",
+            "https:///attr/a/value/b",
+            "https://example.com/attr/a/value/b/c",
+            "https://example.com/attrs/a/value/b",
+            "https://example.com/attr/a/values/b",
+            "https://example.com/attr/a/value/b c",
+            "https://example.com/attr/a/value/b\n",
+            "https://example.com/attr/a/value/é",
+            long.as_str(),
+        ] {
+            assert_eq!(shaped(fqn), Err(EnvelopeRefusal::Policy), "{fqn:?}");
         }
     }
 

@@ -436,6 +436,10 @@ session_ttl_secs = 900
 operator_client_ids = ["moderation"]
 moderation_refresh_secs = 30
 decisions = "local"                # local | shadow | pdp (needs [catalog.authz] endpoint)
+catalog_decisions = "local"        # who decides a catalog's attribute (opentdf-platform#78): local | shadow | pdp (needs [catalog.authz])
+catalog_action = "publish"         # the action catalog_decisions asks the platform for
 ```
+
+`catalog_decisions` is apart from `decisions`: the platform grants `publish` on a catalog attribute only once opentdf-platform#78's rules are live (the own-account rule on `purchase/value/<uuid>` first; campaign and `creator` values are read-only there until it adds them). Switching to `pdp` before then refuses every catalog publish it doesn't grant, campaign catalogs included. Run `shadow` first: it enforces the node's rule and logs `Publish decision shadow: agrees` / `disagrees` (`on="catalog"`) for each publish. See [creator-catalogs.md](creator-catalogs.md#the-envelope).
 
 The node's IAM role needs `s3:PutObject`, `s3:GetObject` and `s3:ListBucket` on `<prefix>moderation/*`, which includes `moderation/audit/` and the conditional creates of `moderation/publishers/` (see [IAM](#iam)), and `s3:PutObject` and `s3:GetObject` on `<prefix>catalog-transitions/*` (see [IAM for deletion](#iam-for-deletion)).
