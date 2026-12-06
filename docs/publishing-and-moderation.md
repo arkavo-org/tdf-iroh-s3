@@ -14,6 +14,7 @@ A publisher's CWT must:
 
 - be verified against the node's key set and `[http] expected_issuer`;
 - carry `aud` = `[publishing] audience` (default `arkavo`, the identity.arkavo.net passkey token);
+- live at most an hour: `exp - iat` of 3600 s or less. Every token identity mints for a person lives at most an hour except its registration token, which lives about 99 years and stays valid after the account is deleted. This also holds on a node with `[publishing] required = false`;
 - list `[publishing] entitlement` in `arkavo_entitlements`. The default is `https://patreon.arkavo.com/attr/arkavo-creator/value/publish`, issued by authnz-rs#91;
 - name a person, not a service client (`client:*`);
 - name a subject that is not suspended.

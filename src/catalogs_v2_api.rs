@@ -1192,14 +1192,17 @@ mod tests {
 
     fn token_for(sub: &str, aud: &str, extras: &[(&str, Value)]) -> String {
         let (sk, _) = keypair();
+        // One reading of the clock: two could straddle a second and make
+        // the token live 3601 s, over the publisher limit.
+        let now = now_secs();
         mint_with_aud(
             &sk,
             b"kid-1",
             "https://identity.test",
             sub,
             aud,
-            now_secs(),
-            now_secs() + 3600,
+            now,
+            now + 3600,
             extras,
         )
     }

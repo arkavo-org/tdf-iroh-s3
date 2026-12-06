@@ -59,6 +59,12 @@ use crate::publish_decision::{
 pub const DEFAULT_PUBLISH_ENTITLEMENT: &str =
     "https://patreon.arkavo.com/attr/arkavo-creator/value/publish";
 
+/// The longest publisher token lifetime (`exp - iat`) accepted, in seconds.
+/// Every token identity mints for a person lives at most an hour (the
+/// passkey CWT and its renewal, OIDC tokens), except its registration
+/// token, which lives about 99 years and outlives a deleted account.
+pub const MAX_PUBLISHER_TOKEN_SECS: i64 = 3600;
+
 pub(crate) const SUSPENSIONS: &str = "suspensions";
 pub(crate) const BLOCKS: &str = "blocks";
 /// `moderation/catalog-blocks/<subject>`: a sibling of `blocks/`, because
@@ -920,6 +926,7 @@ impl PublishPolicy {
                 now_secs(),
                 VerifyOpts {
                     expected_aud: self.audience.as_deref(),
+                    max_lifetime: Some(MAX_PUBLISHER_TOKEN_SECS),
                 },
             )
             .await
@@ -1588,6 +1595,29 @@ mod tests {
     const ISS: &str = "https://identity.arkavo.net";
 
     fn token(sub: &str, aud: &str, entitlements: &[&str], roles: &[&str]) -> String {
+        token_for(sub, aud, entitlements, roles, 600)
+    }
+
+    /// An entitled creator's token living one second over
+    /// [`MAX_PUBLISHER_TOKEN_SECS`], as identity's registration token does
+    /// (by about 99 years).
+    fn long_lived(sub: &str) -> String {
+        token_for(
+            sub,
+            "arkavo",
+            &[DEFAULT_PUBLISH_ENTITLEMENT],
+            &[],
+            MAX_PUBLISHER_TOKEN_SECS + 1,
+        )
+    }
+
+    fn token_for(
+        sub: &str,
+        aud: &str,
+        entitlements: &[&str],
+        roles: &[&str],
+        lifetime: i64,
+    ) -> String {
         let (sk, _) = keypair();
         let now = now_secs();
         let text = |s: &str| Value::Text(s.into());
@@ -1599,7 +1629,10 @@ mod tests {
                 (Value::Integer(1.into()), text(ISS)),
                 (Value::Integer(2.into()), text(sub)),
                 (Value::Integer(3.into()), text(aud)),
-                (Value::Integer(4.into()), Value::Integer((now + 600).into())),
+                (
+                    Value::Integer(4.into()),
+                    Value::Integer((now + lifetime).into()),
+                ),
                 (Value::Integer(6.into()), Value::Integer(now.into())),
                 (
                     Value::Integer(7.into()),
@@ -2362,6 +2395,7 @@ mod tests {
                 StatusCode::FORBIDDEN,
             ),
             ("garbage".to_string(), StatusCode::UNAUTHORIZED),
+            (long_lived("u1"), StatusCode::UNAUTHORIZED),
         ] {
             let (status, _) = call(&h.app, "POST", "/publish/sessions", &t, signed(&sk, &t)).await;
             assert_eq!(status, want, "{t}");
