@@ -137,12 +137,30 @@ pub struct Block {
     pub reason: String,
     #[serde(default)]
     pub report_id: Option<String>,
+    /// The owner the moderator named, canonical, when it matched the
+    /// recording's owner record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Whether the block was checked against the owner record; absent on a
+    /// block placed without `owner`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_check: Option<OwnerCheck>,
     pub by: String,
     pub at: i64,
     #[serde(default)]
     pub lifted_by: Option<String>,
     #[serde(default)]
     pub lifted_at: Option<i64>,
+}
+
+/// How a block's `owner` was checked (`PUT /moderation/blocks/{hash}`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OwnerCheck {
+    /// The owner record names the subject the moderator gave.
+    Passed,
+    /// The moderator sent `"owner": null`: blocked without the check.
+    Skipped,
 }
 
 /// A blocked creator catalog: the v2 pointer and every catalog document the
@@ -381,6 +399,8 @@ impl Moderation {
             hash: hash_hex.to_ascii_lowercase(),
             reason: "test".into(),
             report_id: None,
+            owner: None,
+            owner_check: None,
             by: "test".into(),
             at: now_secs(),
             lifted_by: None,
@@ -845,6 +865,36 @@ impl PublishGate {
         Ok(())
     }
 
+    /// The block route's owner check: whether `hash`'s owner record names
+    /// `owner`. Never says which account it does name.
+    async fn block_owner(&self, hash: &str, owner: &str) -> Result<(), (StatusCode, &'static str)> {
+        let Some(owners) = self.owners.as_ref() else {
+            return Err((StatusCode::CONFLICT, "recording has no owner"));
+        };
+        let body = match tokio::time::timeout(SESSION_LOOKUP_TIMEOUT, owners.get_owner(hash)).await
+        {
+            Ok(Ok(Some(body))) => body,
+            Ok(Ok(None)) => return Err((StatusCode::CONFLICT, "recording has no owner")),
+            Ok(Err(e)) => {
+                warn!(%hash, error = format!("{e:#}"), "Owner lookup failed; block refused");
+                return Err((StatusCode::BAD_GATEWAY, "storage unavailable"));
+            }
+            Err(_) => {
+                warn!(%hash, "Owner lookup timed out; block refused");
+                return Err((StatusCode::BAD_GATEWAY, "storage unavailable"));
+            }
+        };
+        let record = parse_owner(hash, &body).map_err(|e| {
+            warn!(%hash, error = format!("{e:#}"), "Owner record unreadable; block refused");
+            (StatusCode::BAD_GATEWAY, "storage unavailable")
+        })?;
+        if canonical_subject(&record.subject) != canonical_subject(owner) {
+            warn!(%hash, named = %owner, owner = %record.subject, "Block refused: recording belongs to another account");
+            return Err((StatusCode::CONFLICT, "recording belongs to another account"));
+        }
+        Ok(())
+    }
+
     /// A push is decided by its session (tdf-iroh-s3#44): the decision
     /// service is not asked again. In `pdp` it permitted the session when it
     /// opened, and that holds until the session expires, at most
@@ -1225,6 +1275,26 @@ struct ActionRequest {
     report_id: Option<String>,
     #[serde(default)]
     hide_catalog: bool,
+    /// Blocks only. Absent: `None`; `null`: `Some(None)`, the unchecked
+    /// path; a subject: `Some(Some(_))`, checked against the owner record.
+    #[serde(default, deserialize_with = "present")]
+    owner: Option<Option<String>>,
+}
+
+/// A key that is present, `null` included: `Some` of its value.
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+fn no_owner(body: &ActionRequest) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if body.owner.is_some() {
+        return Err(fail((StatusCode::BAD_REQUEST, "owner applies to blocks")));
+    }
+    Ok(())
 }
 
 fn checked_reason(r: &str) -> Result<String, (StatusCode, Json<serde_json::Value>)> {
@@ -1309,6 +1379,7 @@ async fn suspend<S: ModerationStore>(
     if !is_canonical_subject(&subject) {
         return Err(fail((StatusCode::BAD_REQUEST, "invalid subject")));
     }
+    no_owner(&body)?;
     let record = Suspension {
         subject: subject.clone(),
         reason: checked_reason(&body.reason)?,
@@ -1389,10 +1460,26 @@ async fn block<S: ModerationStore>(
         )));
     }
     let hash = hash.to_ascii_lowercase();
+    let reason = checked_reason(&body.reason)?;
+    let report_id = checked_report_id(body.report_id)?;
+    let (owner, owner_check) = match body.owner {
+        None => (None, None),
+        Some(None) => (None, Some(OwnerCheck::Skipped)),
+        Some(Some(owner)) => {
+            if !valid_subject(&owner) {
+                return Err(fail((StatusCode::BAD_REQUEST, "invalid owner")));
+            }
+            s.gate.block_owner(&hash, &owner).await.map_err(fail)?;
+            let owner = canonical_subject(&owner).to_string();
+            (Some(owner), Some(OwnerCheck::Passed))
+        }
+    };
     let record = Block {
         hash: hash.clone(),
-        reason: checked_reason(&body.reason)?,
-        report_id: checked_report_id(body.report_id)?,
+        reason,
+        report_id,
+        owner,
+        owner_check,
         by,
         at: now_secs(),
         lifted_by: None,
@@ -1401,7 +1488,7 @@ async fn block<S: ModerationStore>(
     audit(s.store.as_ref(), "block", BLOCKS, &hash, &record).await?;
     persist(s.store.as_ref(), BLOCKS, &hash, &record).await?;
     s.gate.moderation.apply_block(record.clone());
-    info!(audit = "block", %hash, by = %record.by, report = ?record.report_id, "Content blocked");
+    info!(audit = "block", %hash, by = %record.by, report = ?record.report_id, owner = ?record.owner, owner_check = ?record.owner_check, "Content blocked");
     Ok(Json(record))
 }
 
@@ -1460,6 +1547,7 @@ async fn block_catalog<S: ModerationStore>(
     if !is_canonical_subject(&subject) {
         return Err(fail((StatusCode::BAD_REQUEST, "invalid subject")));
     }
+    no_owner(&body)?;
     if body.hide_catalog {
         return Err(fail((
             StatusCode::BAD_REQUEST,
@@ -1663,11 +1751,23 @@ mod tests {
     }
 
     fn harness_with(decider: Arc<PublishDecider>) -> Harness {
+        harness_from(decider, None)
+    }
+
+    /// [`harness`], with `owners` as the gate's owner store.
+    fn harness_owned(owners: &Arc<MemOwners>) -> Harness {
+        harness_from(Default::default(), Some(owners))
+    }
+
+    fn harness_from(decider: Arc<PublishDecider>, owners: Option<&Arc<MemOwners>>) -> Harness {
         let (_, vk) = keypair();
         let store = Arc::new(MemModeration::default());
-        let gate = Arc::new(
-            PublishGate::new(Arc::new(Moderation::default())).with_decider(Arc::clone(&decider)),
-        );
+        let mut gate =
+            PublishGate::new(Arc::new(Moderation::default())).with_decider(Arc::clone(&decider));
+        if let Some(owners) = owners {
+            gate = gate.with_owner_store(Arc::clone(owners) as Arc<dyn OwnerStore>);
+        }
+        let gate = Arc::new(gate);
         gate.set_session_key(&node_key());
         let api = Arc::new(ModerationApi {
             store: store.clone(),
@@ -2489,6 +2589,199 @@ mod tests {
         assert!(!h.gate.moderation.is_blocked(&hash));
     }
 
+    /// `PUT /moderation/blocks/{hash}` with `body`, as the operator.
+    async fn put_block(
+        h: &Harness,
+        hash: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        call(
+            &h.app,
+            "PUT",
+            &format!("/moderation/blocks/{hash}"),
+            &operator(),
+            Some(body),
+        )
+        .await
+    }
+
+    /// The stored block record and every audit event of `hash`'s blocks.
+    fn stored_block(
+        h: &Harness,
+        hash: &str,
+    ) -> (Option<serde_json::Value>, Vec<serde_json::Value>) {
+        let records = h.store.records.lock().unwrap();
+        let stored = records
+            .get(&format!("blocks/{hash}"))
+            .map(|b| serde_json::from_slice(b).unwrap());
+        let audits = records
+            .iter()
+            .filter(|(k, _)| k.starts_with("audit/") && k.contains(hash))
+            .map(|(_, b)| serde_json::from_slice(b).unwrap())
+            .collect();
+        (stored, audits)
+    }
+
+    #[tokio::test]
+    async fn a_block_naming_the_owner_passes_the_check() {
+        let owners = Arc::new(MemOwners::default());
+        let hash = owned_hash();
+        seed_owner(&owners, &hash, owner_record(&hash, OWNER_UUID));
+        for named in [OWNER_UUID.to_string(), format!("arkavo:{OWNER_UUID}")] {
+            let h = harness_owned(&owners);
+            let (status, rec) = put_block(
+                &h,
+                &hash,
+                serde_json::json!({ "reason": "takedown", "reportId": "r-9", "owner": named }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{rec}");
+            assert_eq!(rec["owner"], OWNER_UUID, "stored canonical");
+            assert_eq!(rec["ownerCheck"], "passed");
+            assert!(h.gate.moderation.is_blocked(&hash));
+            let (stored, audits) = stored_block(&h, &hash);
+            assert_eq!(stored.unwrap()["ownerCheck"], "passed");
+            assert_eq!(audits.len(), 1);
+            assert_eq!(audits[0]["action"], "block");
+            assert_eq!(audits[0]["record"]["owner"], OWNER_UUID);
+            assert_eq!(audits[0]["record"]["ownerCheck"], "passed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_block_naming_another_owner_or_none_is_refused() {
+        let owners = Arc::new(MemOwners::default());
+        let hash = owned_hash();
+        seed_owner(&owners, &hash, owner_record(&hash, OWNER_UUID));
+        let unowned = "d".repeat(64);
+        let h = harness_owned(&owners);
+        for (hash, owner, want) in [
+            (&hash, "u2", "recording belongs to another account"),
+            (&unowned, OWNER_UUID, "recording has no owner"),
+        ] {
+            let (status, rec) = put_block(
+                &h,
+                hash,
+                serde_json::json!({ "reason": "takedown", "owner": owner }),
+            )
+            .await;
+            // The whole body: the real owner is never named.
+            assert_eq!(
+                (status, rec),
+                (StatusCode::CONFLICT, serde_json::json!({ "error": want }))
+            );
+            assert!(!h.gate.moderation.is_blocked(hash));
+            assert_eq!(stored_block(&h, hash), (None, vec![]), "nothing written");
+        }
+        // Without an owner store there is nothing to check against.
+        let h = harness();
+        let (status, rec) = put_block(
+            &h,
+            &hash,
+            serde_json::json!({ "reason": "takedown", "owner": OWNER_UUID }),
+        )
+        .await;
+        assert_eq!(
+            (status, rec["error"].as_str()),
+            (StatusCode::CONFLICT, Some("recording has no owner"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_block_whose_owner_record_cant_be_read_is_502() {
+        let owners = Arc::new(MemOwners::default());
+        let hash = owned_hash();
+        let h = harness_owned(&owners);
+        let body = serde_json::json!({ "reason": "takedown", "owner": OWNER_UUID });
+        owners
+            .down
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (status, rec) = put_block(&h, &hash, body.clone()).await;
+        assert_eq!(
+            (status, rec["error"].as_str()),
+            (StatusCode::BAD_GATEWAY, Some("storage unavailable"))
+        );
+        owners
+            .down
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        seed_owner(&owners, &hash, Bytes::from_static(b"not json"));
+        let (status, rec) = put_block(&h, &hash, body).await;
+        assert_eq!(
+            (status, rec["error"].as_str()),
+            (StatusCode::BAD_GATEWAY, Some("storage unavailable"))
+        );
+        assert!(!h.gate.moderation.is_blocked(&hash));
+        assert_eq!(stored_block(&h, &hash), (None, vec![]));
+    }
+
+    #[tokio::test]
+    async fn a_null_owner_skips_the_check_and_an_absent_one_is_unchecked() {
+        let owners = Arc::new(MemOwners::default());
+        let h = harness_owned(&owners);
+        let skipped = "e".repeat(64);
+        let (status, rec) = put_block(
+            &h,
+            &skipped,
+            serde_json::json!({ "reason": "NCII", "owner": null }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{rec}");
+        assert_eq!(rec["ownerCheck"], "skipped");
+        assert!(rec.get("owner").is_none());
+        assert!(h.gate.moderation.is_blocked(&skipped));
+        assert_eq!(
+            stored_block(&h, &skipped).1[0]["record"]["ownerCheck"],
+            "skipped"
+        );
+
+        let legacy = "f".repeat(64);
+        let (status, rec) =
+            put_block(&h, &legacy, serde_json::json!({ "reason": "takedown" })).await;
+        assert_eq!(status, StatusCode::OK, "{rec}");
+        assert!(
+            rec.get("owner").is_none() && rec.get("ownerCheck").is_none(),
+            "{rec}"
+        );
+        assert!(h.gate.moderation.is_blocked(&legacy));
+    }
+
+    #[tokio::test]
+    async fn owner_is_a_valid_subject_and_only_for_blocks() {
+        let h = harness_owned(&Arc::new(MemOwners::default()));
+        let (status, rec) = put_block(
+            &h,
+            &owned_hash(),
+            serde_json::json!({ "reason": "r", "owner": "a..b" }),
+        )
+        .await;
+        assert_eq!(
+            (status, rec["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid owner"))
+        );
+        for uri in [
+            "/moderation/suspensions/u1",
+            "/moderation/blocks/catalogs/u1",
+        ] {
+            let (status, rec) = call(
+                &h.app,
+                "PUT",
+                uri,
+                &operator(),
+                Some(serde_json::json!({ "reason": "r", "owner": "u1" })),
+            )
+            .await;
+            assert_eq!(
+                (status, rec["error"].as_str()),
+                (StatusCode::BAD_REQUEST, Some("owner applies to blocks")),
+                "{uri}"
+            );
+        }
+        assert!(
+            h.store.records.lock().unwrap().is_empty(),
+            "nothing written"
+        );
+    }
+
     #[tokio::test]
     async fn only_allowlisted_service_tokens_operate() {
         let h = harness();
@@ -2675,6 +2968,8 @@ mod tests {
             hash: "ab".repeat(32),
             reason: "r".into(),
             report_id: None,
+            owner: None,
+            owner_check: None,
             by: "client:m".into(),
             at: 1,
             lifted_by: None,

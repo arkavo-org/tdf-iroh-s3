@@ -688,6 +688,8 @@ mod tests {
                     hash: h("b1"),
                     reason: "r".into(),
                     report_id: None,
+                    owner: None,
+                    owner_check: None,
                     by: "op".into(),
                     at: 1,
                     lifted_by: None,

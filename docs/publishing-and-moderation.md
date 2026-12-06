@@ -153,7 +153,7 @@ The authnz-rs `client_credentials` grant mints such tokens. If the list is empty
 |---|---|
 | `PUT /moderation/suspensions/{subject}` `{"reason","reportId"?,"hideCatalog"?}` | Refuses the subject's sessions, pushes and catalog publishes. With `hideCatalog`, `GET /v2/catalogs/{subject}` and `GET /catalog-documents/{hash}` for the subject's documents return 404. |
 | `DELETE /moderation/suspensions/{subject}` | Lifts the suspension. |
-| `PUT /moderation/blocks/{hash}` `{"reason","reportId"?}` | Takedown: iroh pushes of the hash are refused, and so are iroh get and get-many requests for it (a get-many that names it among other hashes is refused whole). Observe requests are always refused. No catalog may list it (403 `content is blocked` on `PUT /v2/catalogs`), and a blocked catalog envelope reads as no catalog (404). |
+| `PUT /moderation/blocks/{hash}` `{"reason","reportId"?,"owner"?}` | Takedown: iroh pushes of the hash are refused, and so are iroh get and get-many requests for it (a get-many that names it among other hashes is refused whole). Observe requests are always refused. No catalog may list it (403 `content is blocked` on `PUT /v2/catalogs`), and a blocked catalog envelope reads as no catalog (404). `owner` guards a block against a wrong report: see [Block owner check](#block-owner-check). |
 | `DELETE /moderation/blocks/{hash}` | Lifts the block. |
 | `PUT /moderation/blocks/catalogs/{subject}` `{"reason","reportId"?}` | Blocks the creator's catalog: `GET /v2/catalogs/{subject}` returns 404, and so does `GET /catalog-documents/{hash}` for any document the subject owns; iroh fetches of those documents are refused. The moderation client writes one when it suspends a creator (tdf-iroh-s3#35). Stored at `moderation/catalog-blocks/<subject>`. |
 | `DELETE /moderation/blocks/catalogs/{subject}` | Lifts the catalog block. |
@@ -162,8 +162,26 @@ The authnz-rs `client_credentials` grant mints such tokens. If the list is empty
 ```bash
 curl -X PUT https://iroh.arkavo.net/moderation/blocks/<hash> \
   -H "Authorization: Bearer <service cwt>" -H "Content-Type: application/json" \
-  -d '{"reason":"hate speech","reportId":"6f9619ff-8b86-d011-b42d-00c04fc964ff"}'
+  -d '{"reason":"hate speech","reportId":"6f9619ff-8b86-d011-b42d-00c04fc964ff","owner":"arkavo:<creator uuid>"}'
 ```
+
+#### Block owner check
+
+A report names the recording by its `payloadHash`, which comes from the reporter, so a block names the creator the report names too. The node checks `owner` against the recording's owner record (`moderation/publishers/<hash>`, [Ownership](#ownership)) before it writes anything:
+
+| `owner` | Answer |
+|---|---|
+| A subject (`arkavo:<uuid>` or bare), and the owner record names it (compared canonically) | 200 with the block, which records `owner` (canonical) and `"ownerCheck":"passed"` |
+| A subject, and the owner record names another | 409 `recording belongs to another account`. The answer never names the real owner. |
+| A subject, and the hash has no owner record (a catalog envelope, or a recording pushed before ownership and never claimed) | 409 `recording has no owner` |
+| A subject, and the owner record can't be read or parsed (5 s) | 502 `storage unavailable` |
+| Not a valid subject | 400 `invalid owner` |
+| `null` | 200 with the block, unchecked, recorded as `"ownerCheck":"skipped"`. Only for a human operator, after a checked call answered 409 `recording has no owner`, for content that must come down at once. Automated enforcement never sends it. |
+| Absent | 200 with the block, unchecked and without `ownerCheck` (until `owner` becomes required) |
+
+A refused block writes nothing. The block's audit event carries `owner` and `ownerCheck` too. A creator's whole catalog, envelopes included, comes down with the catalog block below, not with an owner-checked block. `owner` is refused on suspensions and catalog blocks (400 `owner applies to blocks`).
+
+The rollout comes in two steps: this one accepts `owner` and checks it when present; the next refuses a block without the key (400 `owner required`), once arks and its runbook always send it. `null` stays the explicit skip.
 
 Subjects compare in canonical form: `arkavo:<id>` and a bare `<id>` are the same account. A suspension or catalog block is stored under the bare `<id>`, which must be canonical itself, as the sweep's strict read requires of the key ([`sweep-deletions`](#sweep-deletions), step 1): a `PUT` for `arkavo:arkavo:<id>`, whose canonical form `arkavo:<id>` isn't, is refused with 400 `invalid subject` before anything is written, as is a subject that isn't valid (`a..b`).
 
