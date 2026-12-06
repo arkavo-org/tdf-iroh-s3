@@ -1,20 +1,30 @@
-//! Creator publishing gate and moderation (tdf-iroh-s3#17).
+//! Creator publishing gate and moderation (tdf-iroh-s3#17, #35).
 //!
-//! - **Publishing** needs the Arkavo creator-publishing entitlement in the
-//!   publisher's CWT (`arkavo_entitlements`, issued by authnz-rs#91). An
-//!   entitled publisher opens a short-lived *publish session* naming its
-//!   iroh endpoint ID; the node accepts iroh pushes only from endpoints with
-//!   a live session, and `PUT /tags/catalog/<sub>` only with the entitlement.
-//! - **Suspension** stops a subject publishing (and optionally hides its
-//!   catalog tag) regardless of membership.
-//! - **Takedown** blocks a content hash: iroh fetches of it are refused and
-//!   no tag may point at it. Stored bytes are not deleted.
+//! - **Publishing.** Whether a subject may publish is decided when it opens
+//!   a *publish session* and on `PUT /v2/catalogs/{sub}`
+//!   ([`PublishPolicy::publisher`]): by the creator-publishing entitlement
+//!   in its CWT (`arkavo_entitlements`, issued by authnz-rs#91), or by the
+//!   platform's decision service (`[publishing] decisions`,
+//!   `publish_decision`). A session names the publisher's iroh endpoint ID;
+//!   the node accepts an iroh push only from an endpoint with a live
+//!   session, and only of a hash no other account owns (`ownership`).
+//! - **Suspension** (`moderation/suspensions/<subject>`) stops a subject
+//!   publishing in every decision mode, and with `hideCatalog` hides its
+//!   catalog as a catalog block does. Kept until the platform's suspension
+//!   is seen to deny (#35, step 4e).
+//! - **Takedown** (`moderation/blocks/<hash>`) blocks a content hash: it is
+//!   not pushed, fetched or listed in a catalog, and a blocked catalog
+//!   envelope hides the pointer naming it. Stored bytes are kept until an
+//!   operator deletes them (`request-deletion --hash`).
+//! - **Catalog block** (`moderation/catalog-blocks/<subject>`) hides a
+//!   creator's catalog: `GET /v2/catalogs/{sub}` serves no pointer, and
+//!   every catalog document the subject owns is refused. The moderation
+//!   client is to write one with each suspension (arkavo-rs#93).
 //!
-//! Suspensions and blocks are stored as JSON objects under
-//! `moderation/suspensions/<subject>` and `moderation/blocks/<hash>`. Each
-//! object is its own audit record (who, when, why, report ID), and lifting
-//! one marks it lifted rather than deleting it. Every node re-reads them
-//! periodically, so changes apply without a redeploy.
+//! Each of these JSON objects is its own audit record (who, when, why,
+//! report ID), and lifting one marks it lifted rather than deleting it;
+//! every change is also appended under `moderation/audit/`. Every node
+//! re-reads them periodically, so changes apply without a redeploy.
 //!
 //! Publish sessions are also written to `moderation/sessions/<endpoint>`,
 //! so a push finds its session on any instance, or after a restart, and
@@ -102,7 +112,7 @@ pub struct Suspension {
     pub reason: String,
     #[serde(default)]
     pub report_id: Option<String>,
-    /// Also make `GET /tags/catalog/<subject>` answer 404.
+    /// Also hide the subject's catalog, as a [`CatalogBlock`] does.
     #[serde(default)]
     pub hide_catalog: bool,
     pub by: String,
@@ -129,9 +139,9 @@ pub struct Block {
     pub lifted_at: Option<i64>,
 }
 
-/// A blocked creator catalog: the catalog tag, the v2 pointer and every
-/// catalog document the subject owns are refused (tdf-iroh-s3#35). Written
-/// by the moderation client when it suspends the creator.
+/// A blocked creator catalog: the v2 pointer and every catalog document the
+/// subject owns are refused (tdf-iroh-s3#35). Written by the moderation
+/// client when it suspends the creator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogBlock {
