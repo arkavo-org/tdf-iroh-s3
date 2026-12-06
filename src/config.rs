@@ -48,9 +48,21 @@ pub struct PublishingConfig {
     /// decision service, through `[catalog.authz]`, failing closed).
     #[serde(default)]
     pub decisions: PublishDecisions,
+    /// Who decides whether a publisher may publish a catalog under its
+    /// envelope's one attribute (opentdf-platform#78): `local` (this node:
+    /// a campaign value from that campaign's creator, or the publisher's
+    /// own creator value), `shadow` (both; the local answer is enforced and
+    /// every disagreement logged) or `pdp` (the platform, through
+    /// `[catalog.authz]`, failing closed). `shadow` and `pdp` need
+    /// `[catalog.authz]`.
+    #[serde(default)]
+    pub catalog_decisions: PublishDecisions,
+    /// The action `catalog_decisions` asks the platform for.
+    #[serde(default = "default_catalog_action")]
+    pub catalog_action: String,
 }
 
-/// `[publishing] decisions`.
+/// `[publishing] decisions` and `catalog_decisions`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PublishDecisions {
@@ -70,6 +82,8 @@ impl Default for PublishingConfig {
             operator_client_ids: Vec::new(),
             moderation_refresh_secs: default_moderation_refresh_secs(),
             decisions: PublishDecisions::Local,
+            catalog_decisions: PublishDecisions::Local,
+            catalog_action: default_catalog_action(),
         }
     }
 }
@@ -80,6 +94,10 @@ fn default_true() -> bool {
 
 fn default_publish_entitlement() -> String {
     crate::moderation::DEFAULT_PUBLISH_ENTITLEMENT.to_string()
+}
+
+fn default_catalog_action() -> String {
+    "publish".to_string()
 }
 
 fn default_publisher_audience() -> String {

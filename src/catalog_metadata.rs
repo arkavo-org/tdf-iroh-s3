@@ -181,12 +181,26 @@ fn collect_fqns(policy: &AttributePolicy, out: &mut Vec<String>) {
 }
 
 /// The envelope's one attribute, when `envelope` (its manifest) is a catalog
-/// of `sub`: type [`CATALOG_MIME_TYPE`], a policy of only `uuid` (non-empty)
-/// and `body`, no `dissem`, and `body.dataAttributes` exactly one element
-/// whose `attribute` is a campaign value or `sub`'s creator value, byte for
-/// byte. Either way an attribute the platform grants someone: a value it
-/// never grants would make a catalog nobody can open.
+/// of `sub` by this node's own rule (`[publishing] catalog_decisions =
+/// "local"`): [`envelope_attribute`], and that attribute is a campaign value
+/// or `sub`'s creator value ([`locally_allowed`]).
 pub fn check_envelope(envelope: &ManifestPolicy, sub: &str) -> Result<String, EnvelopeRefusal> {
+    let fqn = envelope_attribute(envelope)?;
+    if locally_allowed(&fqn, sub) {
+        Ok(fqn)
+    } else {
+        Err(EnvelopeRefusal::Policy)
+    }
+}
+
+/// The envelope's one attribute, when `envelope` (its manifest) has a
+/// catalog's shape: type [`CATALOG_MIME_TYPE`], a policy of only `uuid`
+/// (non-empty) and `body`, no `dissem`, and `body.dataAttributes` exactly
+/// one element whose `attribute` is an attribute value FQN
+/// ([`is_value_fqn`]). Which attribute a publisher may use is decided
+/// apart: by this node ([`locally_allowed`]) or by the platform
+/// (opentdf-platform#78).
+pub fn envelope_attribute(envelope: &ManifestPolicy) -> Result<String, EnvelopeRefusal> {
     if envelope.mime_type.as_deref() != Some(CATALOG_MIME_TYPE) {
         return Err(EnvelopeRefusal::NotCatalog);
     }
@@ -205,15 +219,79 @@ pub fn check_envelope(envelope: &ManifestPolicy, sub: &str) -> Result<String, En
         Some([one]) => one.get("attribute").and_then(Value::as_str),
         _ => None,
     };
-    let campaign = |f: &str| {
-        f.strip_prefix(CAMPAIGN_FQN_PREFIX)
-            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let creator = |f: &str| f.strip_prefix(CREATOR_FQN_PREFIX) == Some(sub) && is_lower_uuid(sub);
     match fqn {
-        Some(f) if campaign(f) || creator(f) => Ok(f.to_string()),
+        Some(f) if is_value_fqn(f) => Ok(f.to_string()),
         _ => Err(EnvelopeRefusal::Policy),
     }
+}
+
+/// This node's own rule for a catalog's attribute: a campaign value (digits
+/// only: the platform's Patreon entity resolution grants no other) or
+/// `sub`'s creator value, byte for byte. Either way an attribute the
+/// platform grants someone: a value it never grants would make a catalog
+/// nobody can open.
+pub fn locally_allowed(fqn: &str, sub: &str) -> bool {
+    let campaign = fqn
+        .strip_prefix(CAMPAIGN_FQN_PREFIX)
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    let creator = fqn.strip_prefix(CREATOR_FQN_PREFIX) == Some(sub) && is_lower_uuid(sub);
+    campaign || creator
+}
+
+/// The longest attribute FQN an envelope may carry.
+const MAX_FQN_BYTES: usize = 512;
+
+/// `https://<namespace>/attr/<name>/value/<value>` as the platform's policy
+/// store parses one (opentdf `lib/identifier`), in the lowercase form it
+/// compares: a namespace of dotted labels ([`is_namespace`]), a name and a
+/// value of [`is_identifier`], at most [`MAX_FQN_BYTES`] in all. The
+/// platform lowercases an FQN before it decides, so an uppercase one is
+/// refused here rather than compared byte for byte (with each recording's
+/// policy) as something else.
+pub fn is_value_fqn(fqn: &str) -> bool {
+    if fqn.len() > MAX_FQN_BYTES {
+        return false;
+    }
+    let Some(rest) = fqn.strip_prefix("https://") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    matches!(
+        parts.as_slice(),
+        [namespace, "attr", name, "value", value]
+            if is_namespace(namespace) && is_identifier(name) && is_identifier(value)
+    )
+}
+
+/// One or more labels and a dot each, then a top-level label of two or
+/// more letters. A label is 1–63 of `a-z0-9-`, not starting or ending
+/// with `-`.
+fn is_namespace(ns: &str) -> bool {
+    let labels: Vec<&str> = ns.split('.').collect();
+    let Some((tld, labels)) = labels.split_last() else {
+        return false;
+    };
+    let label = |l: &str| {
+        (1..=63).contains(&l.len())
+            && l.bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    };
+    !labels.is_empty()
+        && labels.iter().all(|l| label(l))
+        && tld.len() >= 2
+        && tld.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// 1–253 of `a-z0-9_-`, starting and ending with a letter or digit.
+fn is_identifier(s: &str) -> bool {
+    let end = |b: Option<u8>| b.is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    (1..=253).contains(&s.len())
+        && s.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        && end(s.bytes().next())
+        && end(s.bytes().last())
 }
 
 /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in lowercase hex.
@@ -514,6 +592,84 @@ mod tests {
             let mut p = envelope_policy(CAMPAIGN);
             p["uuid"] = id.clone();
             assert_eq!(envelope(p), Err(EnvelopeRefusal::NoPolicyId), "{id}");
+        }
+    }
+
+    /// [`envelope_attribute`] of an envelope under `fqn`: its shape only.
+    fn shaped(fqn: &str) -> Result<String, EnvelopeRefusal> {
+        envelope_attribute(
+            &read_manifest(&envelope_manifest(envelope_policy(fqn), &[KAS])).unwrap(),
+        )
+    }
+
+    #[test]
+    fn any_one_attribute_value_has_an_envelopes_shape() {
+        let purchase = format!("https://arkavo.net/attr/purchase/value/{SUB}");
+        let creator = format!("{CREATOR_FQN_PREFIX}someone-else");
+        let longest = format!(
+            "https://example.com/attr/{}/value/{}",
+            "n".repeat(253),
+            "v".repeat(200)
+        );
+        for fqn in [
+            CAMPAIGN,
+            purchase.as_str(),
+            creator.as_str(),
+            "https://example.com/attr/a/value/b",
+            "https://patreon.arkavo.com/attr/campaign-tier/value/13167240_supporter",
+            "https://a-b.c0.example.io/attr/x_y/value/1",
+            longest.as_str(),
+        ] {
+            assert_eq!(shaped(fqn), Ok(fqn.to_string()), "{fqn}");
+        }
+        // The purchase value isn't this node's to allow: the platform decides.
+        assert!(!locally_allowed(&purchase, SUB));
+        let long = format!(
+            "https://example.com/attr/a/value/{}",
+            "v".repeat(MAX_FQN_BYTES)
+        );
+        let long_name = format!("https://example.com/attr/{}/value/v", "n".repeat(254));
+        let long_label = format!("https://{}.com/attr/a/value/b", "l".repeat(64));
+        for fqn in [
+            "",
+            "a",
+            "http://example.com/attr/a/value/b",
+            "https://example.com/attr/a",
+            "https://example.com/attr/a/value/",
+            "https://example.com/attr//value/b",
+            "https:///attr/a/value/b",
+            "https://example.com/attr/a/value/b/c",
+            "https://example.com/attrs/a/value/b",
+            "https://example.com/attr/a/values/b",
+            "https://example.com/attr/a/value/b c",
+            "https://example.com/attr/a/value/b\n",
+            "https://example.com/attr/a/value/é",
+            long.as_str(),
+            // The platform lowercases before it decides: only that form.
+            "https://PATREON.arkavo.com/attr/campaign/value/12345678",
+            "https://example.com/attr/A/value/b",
+            "https://example.com/attr/a/value/B",
+            // Namespace: dotted labels, a top-level label of letters.
+            "https://localhost/attr/a/value/b",
+            "https://example.c/attr/a/value/b",
+            "https://example.c0m/attr/a/value/b",
+            "https://ex_ample.com/attr/a/value/b",
+            "https://-example.com/attr/a/value/b",
+            "https://example-.com/attr/a/value/b",
+            "https://example..com/attr/a/value/b",
+            "https://example.com:443/attr/a/value/b",
+            long_label.as_str(),
+            // Name and value: a-z0-9_-, a letter or digit at each end.
+            "https://example.com/attr/a/value/b.c",
+            "https://example.com/attr/a/value/-b",
+            "https://example.com/attr/a/value/b_",
+            "https://example.com/attr/a/value/b?c",
+            "https://example.com/attr/a/value/b#c",
+            "https://example.com/attr/a/value/b%20",
+            "https://example.com/attr/a@b/value/c",
+            long_name.as_str(),
+        ] {
+            assert_eq!(shaped(fqn), Err(EnvelopeRefusal::Policy), "{fqn:?}");
         }
     }
 

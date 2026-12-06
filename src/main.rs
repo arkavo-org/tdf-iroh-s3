@@ -297,6 +297,19 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    // Catalog publish decisions (opentdf-platform#78) ask the same service
+    // as catalog reads: without it every catalog publish would fail closed.
+    if config.publishing.catalog_decisions != PublishDecisions::Local {
+        anyhow::ensure!(
+            provider.is_some(),
+            "[publishing] catalog_decisions = {:?} needs [catalog.authz]",
+            config.publishing.catalog_decisions
+        );
+        anyhow::ensure!(
+            !config.publishing.catalog_action.trim().is_empty(),
+            "[publishing] catalog_action must not be empty"
+        );
+    }
     // A chain read back from a publish session carries no token, so the
     // OpenTDF client's token mode could never decide a push: every push
     // would be refused.
@@ -430,6 +443,14 @@ async fn main() -> Result<()> {
                 action: node.config.catalog.authz.action.clone(),
                 environment: environment.clone(),
             },
+            catalogs_v2_api::Publishers {
+                mode: pub_cfg.catalog_decisions,
+                action: pub_cfg.catalog_action.clone(),
+            },
+        );
+        info!(
+            "Catalog publish decisions: {:?} (action {:?})",
+            pub_cfg.catalog_decisions, pub_cfg.catalog_action
         );
         if provider.is_none() {
             tracing::warn!(

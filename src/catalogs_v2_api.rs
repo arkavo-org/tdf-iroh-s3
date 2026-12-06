@@ -56,6 +56,7 @@ use crate::creator_catalog::{
 };
 use crate::deletion::{Transition, TransitionBase, transition_name};
 use crate::moderation::{bearer, canonical_subject, now_secs};
+use crate::publish_decision::{PublishDecisions, Verdict, log_shadow};
 use crate::tags_api::{
     ApiState, TagStore, authorize_catalog_reader, authorize_publisher, is_blocked,
 };
@@ -188,6 +189,7 @@ pub struct V2State<S: TagStore> {
     pub passkeys: Passkeys,
     pub status: Arc<dyn CredentialStatus>,
     pub readers: Readers,
+    pub publishers: Publishers,
     /// catalog hash → its envelope's attribute, read from its index record.
     attributes: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
@@ -201,6 +203,24 @@ pub struct Readers {
     pub action: String,
     /// Environment claims this node asserts, appended to the chain.
     pub environment: Option<serde_json::Value>,
+}
+
+/// Who decides whether a publisher may publish a catalog under its
+/// envelope's one attribute (`[publishing] catalog_decisions`,
+/// opentdf-platform#78). The platform is asked through [`Readers`]'
+/// provider, with the publisher's chain, the same as a reader's.
+pub struct Publishers {
+    pub mode: PublishDecisions,
+    pub action: String,
+}
+
+impl Default for Publishers {
+    fn default() -> Self {
+        Self {
+            mode: PublishDecisions::Local,
+            action: "publish".into(),
+        }
+    }
 }
 
 /// A catalog's index record (`catalog-indexes/<hash>`): what the node
@@ -438,19 +458,61 @@ async fn put_catalog<S: TagStore>(
             "invalid bundle: catalogHash or catalogSize does not match the document".into(),
         ));
     }
-    let attribute = envelope_attribute(&document, &sub)
+    let mode = state.publishers.mode;
+    let attribute = envelope_attribute(&document, mode)
         .map_err(|why| reject(StatusCode::UNPROCESSABLE_ENTITY, why.into()))?;
-    // A campaign's catalog comes from its creator, as identity asserts it.
-    let campaign = attribute
-        .strip_prefix(CAMPAIGN_FQN_PREFIX)
-        .map(str::to_string);
-    if let Some(id) = &campaign
-        && !owns_campaign(&claims, id)
-    {
-        return Err(reject(
-            StatusCode::FORBIDDEN,
-            "catalog campaign is not the publisher's".into(),
-        ));
+    // Whether this publisher may publish a catalog under it: this node's
+    // own rule (a campaign value only from that campaign's creator, as
+    // identity asserts it, or the publisher's own creator value), or the
+    // platform's decision (opentdf-platform#78).
+    let local = local_publisher(&claims, &attribute, &sub);
+    match mode {
+        PublishDecisions::Local => {
+            local.map_err(|(status, why)| reject(status, why.into()))?;
+        }
+        PublishDecisions::Shadow => {
+            let verdict = match state
+                .decide_publisher(&claims, &headers, &hash, &attribute)
+                .await
+            {
+                Ok(verdict) => verdict,
+                Err((_, why)) => {
+                    warn!(%sub, reason = why, "Catalog publish shadow: chain refused");
+                    Verdict::Unavailable
+                }
+            };
+            info!(
+                %sub,
+                %hash,
+                %attribute,
+                local_permits = local.is_ok(),
+                ?verdict,
+                "Catalog publish shadow"
+            );
+            log_shadow("catalog", &sub, local.is_ok(), verdict);
+            local.map_err(|(status, why)| reject(status, why.into()))?;
+        }
+        PublishDecisions::Pdp => {
+            let verdict = state
+                .decide_publisher(&claims, &headers, &hash, &attribute)
+                .await
+                .map_err(|(status, why)| reject(status, why.into()))?;
+            match verdict {
+                Verdict::Permit => {}
+                Verdict::Deny => {
+                    return Err(reject(
+                        StatusCode::FORBIDDEN,
+                        "catalog attribute not permitted".into(),
+                    ));
+                }
+                Verdict::Unavailable => {
+                    return Err(reject(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "decision service unavailable".into(),
+                    ));
+                }
+            }
+        }
     }
 
     // 5. The index: the recordings the envelope lists, which the node can't
@@ -840,20 +902,47 @@ async fn dropped<S: TagStore>(
         .collect())
 }
 
-/// The envelope's one attribute, or the 422 reason `document` is not an
-/// envelope of `sub`'s catalog.
-fn envelope_attribute(document: &[u8], sub: &str) -> Result<String, &'static str> {
+/// The envelope's one attribute, or the 422 reason `document` is not a
+/// catalog envelope. Its shape only: which attribute the publisher may use
+/// is [`local_publisher`]'s or the platform's.
+fn envelope_attribute(document: &[u8], mode: PublishDecisions) -> Result<String, &'static str> {
     let not_tdf = "document is not a TDF";
     let manifest = crate::validation::structure::validate_tdf_structure(document)
         .map_err(|_| not_tdf)?
         .to_json()
         .map_err(|_| not_tdf)?;
     let manifest = catalog_metadata::read_manifest(manifest.as_bytes()).ok_or(not_tdf)?;
-    catalog_metadata::check_envelope(&manifest, sub).map_err(|why| match why {
+    catalog_metadata::envelope_attribute(&manifest).map_err(|why| match why {
         EnvelopeRefusal::NotCatalog => "document is not a catalog",
         EnvelopeRefusal::NoPolicyId => "catalog policy has no uuid",
+        EnvelopeRefusal::Policy if mode == PublishDecisions::Pdp => {
+            "catalog policy must be one attribute value"
+        }
         EnvelopeRefusal::Policy => "catalog policy must be one campaign or the creator attribute",
     })
+}
+
+/// This node's own rule for a catalog's attribute (`local`, and the
+/// enforced answer in `shadow`): a campaign value only from that
+/// campaign's creator, or `sub`'s own creator value.
+fn local_publisher(
+    claims: &crate::auth::VerifiedClaims,
+    attribute: &str,
+    sub: &str,
+) -> Result<(), (StatusCode, &'static str)> {
+    if !catalog_metadata::locally_allowed(attribute, sub) {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "catalog policy must be one campaign or the creator attribute",
+        ));
+    }
+    match attribute.strip_prefix(CAMPAIGN_FQN_PREFIX) {
+        Some(id) if !owns_campaign(claims, id) => Err((
+            StatusCode::FORBIDDEN,
+            "catalog campaign is not the publisher's",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Whether the token's `arkavo_patreon` names its subject the creator of
@@ -961,6 +1050,51 @@ impl<S: TagStore> V2State<S> {
             }
         }
     }
+
+    /// Whether the publisher of `headers` may publish the catalog `hash`
+    /// under `attribute`, asked of the platform as a reader is
+    /// (opentdf-platform#78): the same chain, `[publishing] catalog_action`.
+    /// A device token that fails is the chain's refusal (`Err`); no
+    /// provider, or no answer, is [`Verdict::Unavailable`].
+    async fn decide_publisher(
+        &self,
+        claims: &crate::auth::VerifiedClaims,
+        headers: &HeaderMap,
+        hash: &str,
+        attribute: &str,
+    ) -> Result<Verdict, (StatusCode, &'static str)> {
+        let Some(provider) = &self.readers.provider else {
+            warn!(%hash, "Catalog publish decision: no decision service configured");
+            return Ok(Verdict::Unavailable);
+        };
+        let token = bearer(headers).expect("the publisher's token was verified");
+        let chain = crate::entity_chain::person_chain(
+            &self.api.verifier,
+            claims,
+            token,
+            headers,
+            self.readers.environment.as_ref(),
+            now_secs(),
+        )
+        .await?;
+        let req = DecisionRequest {
+            chain,
+            action: self.publishers.action.clone(),
+            resource_type: ResourceType::CatalogItem,
+            resources: vec![(hash.to_string(), vec![attribute.to_string()])],
+        };
+        Ok(match provider.decide(req).await {
+            Ok(verdicts) if verdicts.get(hash) == Some(&true) => Verdict::Permit,
+            Ok(_) => {
+                info!(sub = %claims.sub, %hash, %attribute, "Catalog publish not permitted");
+                Verdict::Deny
+            }
+            Err(e) => {
+                warn!(%hash, error = %e, "Catalog publish decision failed; failing closed");
+                Verdict::Unavailable
+            }
+        })
+    }
 }
 
 async fn get_pointer<S: TagStore>(
@@ -1019,6 +1153,7 @@ pub fn state<S: TagStore>(
     rp_id: &str,
     status_url: &str,
     readers: Readers,
+    publishers: Publishers,
 ) -> Arc<V2State<S>> {
     let status: Arc<dyn CredentialStatus> = if status_url.is_empty() {
         warn!(
@@ -1033,6 +1168,7 @@ pub fn state<S: TagStore>(
         passkeys: Passkeys::for_rp(rp_id),
         status,
         readers,
+        publishers,
         attributes: Default::default(),
     })
 }
@@ -1127,16 +1263,22 @@ mod tests {
     }
 
     fn harness_with(decisions: bool) -> Harness {
-        build(decisions, true)
+        build(decisions, true, PublishDecisions::Local)
+    }
+
+    /// As [`harness`], with `[publishing] catalog_decisions = mode`, and a
+    /// decision service only with `provider`.
+    fn harness_deciding(mode: PublishDecisions, provider: bool) -> Harness {
+        build(provider, true, mode)
     }
 
     /// As [`harness`], on an ungated node (`publishing: None`, development
     /// only): tokens are verified, nothing else.
     fn harness_ungated() -> Harness {
-        build(true, false)
+        build(true, false, PublishDecisions::Local)
     }
 
-    fn build(decisions: bool, gated: bool) -> Harness {
+    fn build(decisions: bool, gated: bool, mode: PublishDecisions) -> Harness {
         let (_, token_vk) = keypair();
         let store = Arc::new(MemStore::new());
         let moderation = Arc::new(Moderation::default());
@@ -1174,6 +1316,10 @@ mod tests {
                 provider: decisions.then(|| Arc::clone(&decider) as SharedDecisionProvider),
                 action: "read".into(),
                 environment: None,
+            },
+            publishers: Publishers {
+                mode,
+                action: "publish".into(),
             },
             attributes: Default::default(),
         });
@@ -1681,6 +1827,184 @@ mod tests {
         // The campaign's creator publishes.
         let r = put(&h, SUB, &token(SUB), bundle()).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+    }
+
+    /// The purchase value of `SUB`'s own catalog (opentdf-platform#78).
+    fn purchase() -> String {
+        format!("https://arkavo.net/attr/purchase/value/{SUB}")
+    }
+
+    /// A catalog of payload(1) under `attribute`: the recording's manifest
+    /// names it, and `SUB` owns the recording. Returns the envelope.
+    async fn under(h: &Harness, attribute: &str) -> Vec<u8> {
+        let policy = json!({ "uuid": "r", "body": {
+            "dataAttributes": [{ "attribute": attribute }], "dissem": [] } });
+        h.store
+            .ingest_with_manifest(&payload(1), PAYLOAD_SIZE, manifest(policy, &[KAS]))
+            .await;
+        h.store.own(&payload(1), SUB).await;
+        envelope_tdf(envelope_policy(attribute), CATALOG_MIME_TYPE, b"x")
+    }
+
+    /// The resources of each `publish` question the platform was asked, in
+    /// order.
+    fn publish_questions(h: &Harness) -> Vec<Vec<(String, Vec<String>)>> {
+        h.decider
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.action == "publish")
+            .map(|r| r.resources.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn by_default_this_node_decides_the_catalog_attribute() {
+        // `local`: a purchase value isn't one this node allows, and the
+        // platform isn't asked.
+        let h = harness();
+        let document = under(&h, &purchase()).await;
+        let r = publish(&h, 1, &document).await;
+        assert_eq!(
+            (r.status, r.error().as_str()),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "catalog policy must be one campaign or the creator attribute"
+            )
+        );
+        assert!(publish_questions(&h).is_empty());
+        assert!(h.store.catalog_pointers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn in_pdp_the_platform_decides_the_catalog_attribute() {
+        for (answer, status, error) in [
+            (Some(true), StatusCode::OK, ""),
+            (
+                Some(false),
+                StatusCode::FORBIDDEN,
+                "catalog attribute not permitted",
+            ),
+            (
+                None,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "decision service unavailable",
+            ),
+        ] {
+            let h = harness_deciding(PublishDecisions::Pdp, true);
+            *h.decider.answer.lock().unwrap() = answer;
+            let document = under(&h, &purchase()).await;
+            let r = publish(&h, 1, &document).await;
+            assert_eq!(
+                (r.status, r.error().as_str()),
+                (status, error),
+                "{answer:?}"
+            );
+            // One question: `publish` on the catalog, by the publisher.
+            {
+                let asked = h.decider.asked.lock().unwrap();
+                assert_eq!(asked.len(), 1, "{answer:?}");
+                assert_eq!(asked[0].action, "publish");
+                assert_eq!(asked[0].resource_type, ResourceType::CatalogItem);
+                assert_eq!(
+                    asked[0].resources,
+                    vec![(hash_of(&document), vec![purchase()])]
+                );
+                assert!(asked[0].chain[0].is_subject());
+                assert!(asked[0].chain[0].token.is_some(), "the publisher's token");
+                assert_eq!(asked[0].chain.len(), 1, "no devices, no environment");
+            }
+            let stored = !h.store.catalog_pointers.lock().await.is_empty();
+            assert_eq!(stored, status == StatusCode::OK, "{answer:?}");
+            assert_eq!(
+                !h.store.catalog_documents.lock().await.is_empty(),
+                status == StatusCode::OK,
+                "{answer:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn in_pdp_the_platform_decides_a_campaign_catalog_too() {
+        // The platform, not the token's `arkavo_patreon`, decides who
+        // publishes under a campaign.
+        let h = harness_deciding(PublishDecisions::Pdp, true);
+        ingest(&h, 1).await;
+        let document = envelope(1);
+        let t = token_with(SUB, &publisher_claims(None));
+        let r = put(
+            &h,
+            SUB,
+            &t,
+            body(&document, &signed(1, &document, &index())),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+        assert_eq!(
+            publish_questions(&h),
+            vec![vec![(hash_of(&document), vec![CAMPAIGN.to_string()])]]
+        );
+    }
+
+    #[tokio::test]
+    async fn in_pdp_an_envelope_still_carries_one_attribute_value() {
+        let h = harness_deciding(PublishDecisions::Pdp, true);
+        for fqn in ["not-an-attribute", "https://example.com/attr/a/value/b/c"] {
+            let document = envelope_tdf(envelope_policy(fqn), CATALOG_MIME_TYPE, b"x");
+            let r = publish(&h, 1, &document).await;
+            assert_eq!(
+                (r.status, r.error().as_str()),
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "catalog policy must be one attribute value"
+                ),
+                "{fqn}"
+            );
+        }
+        assert!(publish_questions(&h).is_empty());
+    }
+
+    #[tokio::test]
+    async fn in_pdp_without_a_decision_service_catalogs_fail_closed() {
+        let h = harness_deciding(PublishDecisions::Pdp, false);
+        let document = under(&h, &purchase()).await;
+        let r = publish(&h, 1, &document).await;
+        assert_eq!(
+            (r.status, r.error().as_str()),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "decision service unavailable"
+            )
+        );
+        assert!(h.store.catalog_pointers.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn in_shadow_this_node_decides_and_the_platform_is_asked() {
+        // The platform would permit the purchase catalog; this node's
+        // answer is the one enforced.
+        let h = harness_deciding(PublishDecisions::Shadow, true);
+        let document = under(&h, &purchase()).await;
+        let r = publish(&h, 1, &document).await;
+        assert_eq!(
+            (r.status, r.error().as_str()),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "catalog policy must be one campaign or the creator attribute"
+            )
+        );
+        assert_eq!(publish_questions(&h).len(), 1);
+        assert!(h.store.catalog_pointers.lock().await.is_empty());
+
+        // The platform would deny the campaign catalog its creator
+        // publishes; it is published.
+        let h = harness_deciding(PublishDecisions::Shadow, true);
+        *h.decider.answer.lock().unwrap() = Some(false);
+        ingest(&h, 1).await;
+        let r = publish(&h, 1, &envelope(1)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+        assert_eq!(publish_questions(&h).len(), 1);
     }
 
     #[tokio::test]
