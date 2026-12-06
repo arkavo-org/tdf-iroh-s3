@@ -48,6 +48,13 @@ pub trait ObjectStore: Send + Sync + 'static {
     /// The current object's body, or `None` (no object, or a delete marker).
     fn get(&self, key: &str) -> impl Future<Output = anyhow::Result<Option<Bytes>>> + Send;
 
+    /// [`get`](Self::get) with the current version's ID, both from the one
+    /// read: what a caller judges is exactly the version it names.
+    fn get_versioned(
+        &self,
+        key: &str,
+    ) -> impl Future<Output = anyhow::Result<Option<(Bytes, String)>>> + Send;
+
     /// Whether `key` has a current object, and its `owner` metadata
     /// (`x-amz-meta-owner`): `None` for no object, `Some(None)` for an
     /// object stored without it.
@@ -64,6 +71,14 @@ pub trait ObjectStore: Send + Sync + 'static {
     /// concurrent conditional write to the key is still in progress after
     /// the retries (S3's 409): whether one exists is unknown.
     fn create(&self, key: &str, body: Bytes) -> impl Future<Output = anyhow::Result<bool>> + Send;
+
+    /// [`create`](Self::create), with the new version's ID: `None` when a
+    /// current object exists and nothing was written.
+    fn create_versioned(
+        &self,
+        key: &str,
+        body: Bytes,
+    ) -> impl Future<Output = anyhow::Result<Option<String>>> + Send;
 
     /// Delete every version and every delete marker of exactly `key`, and
     /// return how many there were. Keys that only start with `key` are
@@ -323,6 +338,18 @@ pub(crate) mod mem {
             Ok(state.current(key).and_then(|v| v.body.clone()))
         }
 
+        async fn get_versioned(&self, key: &str) -> anyhow::Result<Option<(Bytes, String)>> {
+            let hook = self.state().get_hooks.remove(key);
+            if let Some(hook) = hook {
+                hook(self);
+            }
+            let mut state = self.state();
+            state.injected(Op::Get, |k| k == key)?;
+            Ok(state
+                .current(key)
+                .and_then(|v| Some((v.body.clone()?, v.id.clone()))))
+        }
+
         async fn head_owner(&self, key: &str) -> anyhow::Result<Option<Option<String>>> {
             let mut state = self.state();
             state.injected(Op::Get, |k| k == key)?;
@@ -344,6 +371,16 @@ pub(crate) mod mem {
             }
             state.add(key, Some(body), None);
             Ok(true)
+        }
+
+        async fn create_versioned(&self, key: &str, body: Bytes) -> anyhow::Result<Option<String>> {
+            let mut state = self.state();
+            state.injected(Op::Put, |k| k == key)?;
+            if state.current(key).is_some() {
+                return Ok(None);
+            }
+            state.add(key, Some(body), None);
+            Ok(state.current(key).map(|v| v.id.clone()))
         }
 
         async fn delete_all_versions(&self, key: &str) -> anyhow::Result<usize> {

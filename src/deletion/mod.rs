@@ -21,6 +21,7 @@ use crate::creator_catalog::Object;
 
 pub mod due;
 pub mod fold;
+pub mod lease;
 pub mod operator;
 pub mod snapshot;
 pub mod sweep;

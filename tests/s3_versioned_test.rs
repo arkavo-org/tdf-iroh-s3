@@ -2,7 +2,8 @@
 //! creates, delete markers, version listing across pages and version
 //! deletion (plan call 12: every version, or the ones named), and a
 //! publish's transition writes: the
-//! conditional create and the replace over an ETag. Every test is ignored, and passes without touching S3 when
+//! conditional create and the replace over an ETag; and the deletion
+//! lease. Every test is ignored, and passes without touching S3 when
 //! `TDF_IROH_S3_VERSIONED_BUCKET` or `AWS_REGION` is unset:
 //!
 //! ```text
@@ -326,6 +327,101 @@ async fn a_transition_is_created_once_and_replaced_over_its_etag() {
         // One version per successful write.
         let key = format!("catalog-transitions/{sub}/{name}");
         assert_eq!(s3.list_versions(&key).await.unwrap().len(), 2);
+    })
+    .catch_unwind()
+    .await;
+    clean_up(&s3, outcome).await;
+}
+
+/// `n` clients on one fresh test prefix, as separate runs sharing the
+/// bucket would be, or `None` to skip.
+async fn scratch_clients(test: &str, n: usize) -> Option<Vec<S3Client>> {
+    let (Ok(bucket), Ok(region)) = (
+        std::env::var("TDF_IROH_S3_VERSIONED_BUCKET"),
+        std::env::var("AWS_REGION"),
+    ) else {
+        eprintln!("{test} skipped: set TDF_IROH_S3_VERSIONED_BUCKET and AWS_REGION");
+        return None;
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let prefix = format!(
+        "tdf-iroh-s3-versioned-test/{test}-{}-{nanos}/",
+        std::process::id()
+    );
+    let mut clients = Vec::new();
+    for _ in 0..n {
+        clients.push(S3Client::new(&bucket, &region, &prefix).await.unwrap());
+    }
+    Some(clients)
+}
+
+/// The deletion lease on real S3: the version IDs a create and a read
+/// return, one holder at a time, the takeover of an expired lease, and a
+/// late release that leaves the taker's lease. Nothing is left behind.
+#[tokio::test]
+#[ignore = "needs a real versioned bucket: TDF_IROH_S3_VERSIONED_BUCKET"]
+async fn the_deletion_lease_takes_turns() {
+    use std::sync::Arc;
+    use tdf_iroh_s3::deletion::lease::{Clock, LEASE_SECS, LOCK, Leased, Taken};
+
+    let Some(mut clients) = scratch_clients("deletion-lease", 4).await else {
+        return;
+    };
+    // `s3` checks and cleans up; the other three are runs.
+    let s3 = clients.pop().unwrap();
+    let outcome = AssertUnwindSafe(async {
+        let at = |t: i64| -> Clock { Arc::new(move || t) };
+        let t0 = 1_800_000_000;
+
+        let probe = "deletion-requests/probe";
+        let v1 = s3.create_versioned(probe, body("one")).await.unwrap();
+        assert!(v1.is_some());
+        assert_eq!(s3.create_versioned(probe, body("two")).await.unwrap(), None);
+        assert_eq!(
+            s3.get_versioned(probe).await.unwrap(),
+            Some((body("one"), v1.unwrap()))
+        );
+        s3.delete_all_versions(probe).await.unwrap();
+
+        let (d, c, a) = (
+            clients.pop().unwrap(),
+            clients.pop().unwrap(),
+            clients.pop().unwrap(),
+        );
+        let Taken::Leased(first) = Leased::acquire(a, "a", "sweep-deletions --delete", at(t0))
+            .await
+            .unwrap()
+        else {
+            panic!("a takes the free lease");
+        };
+        let Taken::Busy(held) =
+            Leased::acquire(c, "c", "request-deletion", at(t0 + LEASE_SECS - 1))
+                .await
+                .unwrap()
+        else {
+            panic!("c can't take a's unexpired lease");
+        };
+        assert_eq!(held.holder, "a");
+
+        let Taken::Leased(taker) = Leased::acquire(d, "d", "release-owner", at(t0 + LEASE_SECS))
+            .await
+            .unwrap()
+        else {
+            panic!("d takes over a's expired lease");
+        };
+        assert_eq!(s3.list_versions(LOCK).await.unwrap().len(), 1);
+        first.release().await.unwrap();
+        let (lease, _) = s3
+            .get_versioned(LOCK)
+            .await
+            .unwrap()
+            .expect("d's lease stays");
+        assert!(String::from_utf8_lossy(&lease).contains("\"holder\":\"d\""));
+        taker.release().await.unwrap();
+        assert!(s3.list_versions(LOCK).await.unwrap().is_empty());
     })
     .catch_unwind()
     .await;

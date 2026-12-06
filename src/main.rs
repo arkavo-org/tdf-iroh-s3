@@ -14,6 +14,7 @@ use tdf_iroh_s3::authz::{
 use tdf_iroh_s3::catalogs_api;
 use tdf_iroh_s3::catalogs_v2_api;
 use tdf_iroh_s3::config::{AuthzConfig, Config, PublishDecisions};
+use tdf_iroh_s3::deletion::lease::{Clock, LOCK, Leased, Taken};
 use tdf_iroh_s3::deletion::operator::{self, Outcome, Requested};
 use tdf_iroh_s3::deletion::sweep::{Aborted, sweep};
 use tdf_iroh_s3::moderation::{self, Moderation, ModerationApi, PublishGate, PublishPolicy};
@@ -57,7 +58,8 @@ enum Command {
     ///
     /// Deletes every version, so the next push claims the recording. For an
     /// account deleted without emptying its catalog. Exits 1 if nothing is
-    /// released.
+    /// released, or if another deletion run holds the lease
+    /// (deletion-requests/lock).
     ReleaseOwner {
         /// The recording's BLAKE3 hash, 64 lowercase hex characters.
         #[arg(long)]
@@ -77,7 +79,8 @@ enum Command {
     /// subject's pointers, then its transitions), re-checking each just
     /// before. One line per item, then counts. Anything unreadable aborts
     /// the run before it writes anything. Exits 1 if the run aborts or any
-    /// item fails.
+    /// item fails. --delete first takes the deletion lease
+    /// (deletion-requests/lock), and exits 1 if another run holds it.
     SweepDeletions {
         /// Write and delete; without it, only report.
         #[arg(long)]
@@ -93,7 +96,8 @@ enum Command {
     /// its pointers and every hash its owner records name, then a request
     /// for the subject (its pointers and transitions). Nothing is written
     /// unless every precondition holds. One line per key; sweep-deletions
-    /// --delete then deletes them. Exits 1 if refused.
+    /// --delete then deletes them. Exits 1 if refused, or if another
+    /// deletion run holds the lease (deletion-requests/lock).
     RequestDeletion {
         /// The account, compared canonically: keys carry `<uuid>` for
         /// `arkavo:<uuid>`.
@@ -145,11 +149,54 @@ async fn claim_owners(config: &Config, write: bool) -> Result<()> {
     Ok(())
 }
 
+/// Take the deletion lease for `command` (`deletion::lease`), or refuse:
+/// another deletion run holds it.
+async fn take_lease(config: &Config, command: &str) -> Result<Leased<S3Client>> {
+    let s3 = S3Client::from_config(&config.s3).await?;
+    let holder = format!("{} pid {}", host_name(), std::process::id());
+    let clock: Clock = Arc::new(moderation::now_secs);
+    match Leased::acquire(s3, &holder, command, clock).await? {
+        Taken::Leased(leased) => Ok(leased),
+        Taken::Busy(held) => {
+            anyhow::bail!("another deletion run holds {LOCK}: {held}; try again once it's done")
+        }
+    }
+}
+
+/// Give the lease back. A release that fails is only logged: the lease
+/// expires on its own.
+async fn release(leased: Leased<S3Client>) {
+    if let Err(e) = leased.release().await {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "Deletion lease not released; it expires on its own"
+        );
+    }
+}
+
+/// This machine's name, for the lease's holder: `HOSTNAME`, else what
+/// `hostname` prints.
+fn host_name() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+        })
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "an unnamed host".to_string())
+}
+
 /// `release-owner`: what it did, or why it didn't.
 async fn release_owner(config: &Config, hash: &str, subject: &str, reason: &str) -> Result<()> {
     anyhow::ensure!(!reason.trim().is_empty(), "--reason must not be empty");
-    let s3 = S3Client::from_config(&config.s3).await?;
-    match ownership::release_owner(&s3, hash, subject).await? {
+    let leased = take_lease(config, "release-owner").await?;
+    let released = ownership::release_owner(&leased, hash, subject).await;
+    release(leased).await;
+    match released? {
         Released::Deleted(versions) => {
             println!("released {hash} from {subject} ({versions} versions): {reason}");
             Ok(())
@@ -169,8 +216,17 @@ async fn release_owner(config: &Config, hash: &str, subject: &str, reason: &str)
 /// failed, or when the run aborts: then the lines of what it did until
 /// then, without counts, and the error chain on stderr.
 async fn sweep_deletions(config: &Config, delete: bool) -> Result<()> {
-    let s3 = S3Client::from_config(&config.s3).await?;
-    let report = match sweep(&s3, delete, moderation::now_secs()).await {
+    // A dry run writes nothing, and takes no lease.
+    let swept = if delete {
+        let leased = take_lease(config, "sweep-deletions --delete").await?;
+        let swept = sweep(&leased, true, moderation::now_secs()).await;
+        release(leased).await;
+        swept
+    } else {
+        let s3 = S3Client::from_config(&config.s3).await?;
+        sweep(&s3, false, moderation::now_secs()).await
+    };
+    let report = match swept {
         Ok(report) => report,
         Err(Aborted { report, error }) => {
             for line in &report.lines {
@@ -196,13 +252,15 @@ async fn request_deletion(
     all: bool,
     reason: &str,
 ) -> Result<()> {
-    let s3 = S3Client::from_config(&config.s3).await?;
+    let leased = take_lease(config, "request-deletion").await?;
     let now = moderation::now_secs();
     let requested = if all {
-        operator::request_all(&s3, subject, reason, now).await?
+        operator::request_all(&leased, subject, reason, now).await
     } else {
-        operator::request_hashes(&s3, subject, hashes, reason, now).await?
+        operator::request_hashes(&leased, subject, hashes, reason, now).await
     };
+    release(leased).await;
+    let requested = requested?;
     let reason = reason.trim();
     let other_scope = if all { "hash" } else { "subject" };
     for Requested { key, outcome } in &requested {
