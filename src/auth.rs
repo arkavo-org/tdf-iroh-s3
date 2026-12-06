@@ -58,6 +58,8 @@ pub enum AuthError {
     Expired,
     #[error("token not yet valid")]
     NotYetValid,
+    #[error("token lifetime exceeds {0} s")]
+    Lifetime(i64),
     #[error("required claim missing: {0}")]
     MissingClaim(&'static str),
     #[error("issuer mismatch")]
@@ -99,6 +101,8 @@ impl Aud {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VerifyOpts<'a> {
     pub expected_aud: Option<&'a str>,
+    /// The longest lifetime (`exp - iat`, in seconds) accepted, when set.
+    pub max_lifetime: Option<i64>,
 }
 
 /// The subset of CWT claims the tag and catalog APIs need.
@@ -218,6 +222,7 @@ impl CwtVerifier {
                 now,
                 VerifyOpts {
                     expected_aud: Some(DEVICECHECK_AUD),
+                    ..VerifyOpts::default()
                 },
             )
             .await?;
@@ -267,6 +272,11 @@ impl CwtVerifier {
         }
         if claims.iat > claims.exp {
             return Err(AuthError::Malformed);
+        }
+        if let Some(max) = opts.max_lifetime
+            && claims.exp - claims.iat > max
+        {
+            return Err(AuthError::Lifetime(max));
         }
         if claims.exp <= now - SKEW_SECS {
             return Err(AuthError::Expired);
@@ -1191,6 +1201,23 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AuthError::Expired));
+    }
+
+    #[tokio::test]
+    async fn a_lifetime_limit_refuses_only_longer_tokens() {
+        let (sk, vk) = keypair();
+        let v = verifier(b"kid-1", vk);
+        let opts = VerifyOpts {
+            max_lifetime: Some(3600),
+            ..VerifyOpts::default()
+        };
+        let hour = mint(&sk, b"kid-1", "i", "s", NOW, NOW + 3600);
+        v.verify_with(&hour, NOW, opts).await.unwrap();
+        let longer = mint(&sk, b"kid-1", "i", "s", NOW, NOW + 3601);
+        let err = v.verify_with(&longer, NOW, opts).await.unwrap_err();
+        assert!(matches!(err, AuthError::Lifetime(3600)), "{err}");
+        // Without a limit, a long-lived token still verifies.
+        v.verify(&longer, NOW).await.unwrap();
     }
 
     #[tokio::test]

@@ -15,7 +15,7 @@ use bytes::Bytes;
 use std::sync::Arc;
 use tracing::warn;
 
-use crate::auth::{AuthError, CwtVerifier, VerifiedClaims};
+use crate::auth::{AuthError, CwtVerifier, VerifiedClaims, VerifyOpts};
 use crate::moderation::{Moderation, PublishPolicy, bearer};
 
 /// Storage the catalog APIs need. `S3Client` is the production
@@ -293,7 +293,14 @@ pub async fn authorize_publisher<S: TagStore>(
                 bearer(headers).ok_or((StatusCode::UNAUTHORIZED, "missing bearer token"))?;
             state
                 .verifier
-                .verify(token, crate::moderation::now_secs())
+                .verify_with(
+                    token,
+                    crate::moderation::now_secs(),
+                    VerifyOpts {
+                        max_lifetime: Some(crate::moderation::MAX_PUBLISHER_TOKEN_SECS),
+                        ..VerifyOpts::default()
+                    },
+                )
                 .await
                 .map_err(|e| {
                     warn!(error = %e, "Token verification failed");

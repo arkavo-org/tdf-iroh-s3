@@ -601,7 +601,13 @@ mod tests {
     /// A person token for `sub` (audience `arkavo`), carrying the publishing
     /// entitlement when `entitled`.
     fn token(sub: &str, entitled: bool) -> String {
+        token_living(sub, entitled, 3600)
+    }
+
+    /// [`token`], living `lifetime` seconds (`exp - iat`).
+    fn token_living(sub: &str, entitled: bool, lifetime: i64) -> String {
         let (sk, _) = keypair();
+        let now = now_secs();
         let entitlements = (
             "arkavo_entitlements",
             Value::Array(vec![Value::Text(DEFAULT_PUBLISH_ENTITLEMENT.into())]),
@@ -613,8 +619,8 @@ mod tests {
             "https://identity.test",
             sub,
             "arkavo",
-            now_secs(),
-            now_secs() + 3600,
+            now,
+            now + lifetime,
             &extras,
         )
     }
@@ -1221,5 +1227,22 @@ mod tests {
             (r.status, r.error().as_str()),
             (StatusCode::UNAUTHORIZED, "missing bearer token")
         );
+    }
+
+    /// A publisher token living over an hour, as identity's registration
+    /// token does, is refused gated or not.
+    #[tokio::test]
+    async fn a_publisher_token_living_over_an_hour_is_refused() {
+        for gated in [true, false] {
+            let h = harness(gated);
+            let r = owner_of(&h.app, &payload(1), Some(&token_living(SUB, true, 3601))).await;
+            assert_eq!(
+                (r.status, r.error().as_str()),
+                (StatusCode::UNAUTHORIZED, "invalid token"),
+                "gated: {gated}"
+            );
+            let r = owner_of(&h.app, &payload(1), Some(&token_living(SUB, true, 3600))).await;
+            assert_eq!(r.status, StatusCode::OK, "gated: {gated}");
+        }
     }
 }

@@ -152,7 +152,7 @@ The lists below are complete. `invalid hash` and `storage unavailable` are this 
   - *`pdp` only:* `too many entities`, a chain of more than 8 (the person, the `X-Entity-Token` devices and the node's environment).
 - **401:**
   - `missing bearer token`;
-  - `invalid token`: the token doesn't verify (signature, expiry, issuer, or `aud` other than `[publishing] audience`);
+  - `invalid token`: the token doesn't verify (signature, expiry, issuer, `aud` other than `[publishing] audience`, or a lifetime, `exp - iat`, over 3600 s);
   - *`pdp` only:* `invalid entity token`, an `X-Entity-Token` that isn't a valid DeviceCheck CWT; `entity token subject does not match bearer subject`.
 - **403:**
   - `service tokens cannot publish`: the token names a service client (`client:*`), not a person;
@@ -162,7 +162,7 @@ The lists below are complete. `invalid hash` and `storage unavailable` are this 
 - **502:** `storage unavailable` when the owner record can't be read; `invalid token` when the node can't fetch the key set to check the token.
 - **503:** *`pdp` only:* `decision service unavailable`.
 
-On a node with `[publishing] required = false` only the token is checked, without the audience: its refusals are 401 `missing bearer token` or `invalid token`, 502 `invalid token`, and the route's own 400 `invalid hash`.
+On a node with `[publishing] required = false` only the token is checked, without the audience but with the lifetime: its refusals are 401 `missing bearer token` or `invalid token`, 502 `invalid token`, and the route's own 400 `invalid hash`.
 
 ### `GET /node`: the node's iroh identity
 
@@ -366,7 +366,7 @@ The node checks the following in order:
 
 | Check | Failure |
 |---|---|
-| The token passes the publishing checks in [publishing-and-moderation.md](publishing-and-moderation.md): the audience, the entitlement, a person rather than a service, a subject that isn't suspended. On a node with `[publishing] required = false` the token still has to verify. | 401 missing or invalid; 403 |
+| The token passes the publishing checks in [publishing-and-moderation.md](publishing-and-moderation.md): the audience, a lifetime of at most 3600 s, the entitlement, a person rather than a service, a subject that isn't suspended. On a node with `[publishing] required = false` the token still has to verify, its lifetime included. | 401 missing or invalid; 403 |
 | `{sub}` equals the token's `sub` | 403 `catalog does not match token subject` |
 | `Content-Type` is `application/json` (case-insensitive, parameters allowed) | 415 `content type must be application/json` |
 | The body is at most 10 MiB | 413 `request too large` |
