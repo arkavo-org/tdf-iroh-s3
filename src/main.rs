@@ -803,6 +803,12 @@ async fn decision_provider(config: &Config) -> Result<Option<SharedDecisionProvi
                 .entity_mode
                 .parse()
                 .map_err(|e: String| anyhow::anyhow!(e))?;
+            // The platform's entity resolution rejects a CWT presented as
+            // a token: every decision would fail, on live traffic only.
+            anyhow::ensure!(
+                entity_mode == tdf_iroh_s3::authz::EntityMode::Claims,
+                "[catalog.authz] protocol = \"opentdf-v2\" needs entity_mode = \"claims\""
+            );
             info!(
                 "Decision service protocol opentdf-v2 (PDP {})",
                 authz.endpoint
@@ -819,7 +825,45 @@ async fn decision_provider(config: &Config) -> Result<Option<SharedDecisionProvi
 
 #[cfg(test)]
 mod tests {
-    use super::lower_uuid;
+    use super::{decision_provider, lower_uuid};
+
+    fn authz_config(protocol: &str, entity_mode: &str) -> tdf_iroh_s3::config::Config {
+        toml::from_str(&format!(
+            r#"
+[s3]
+bucket = "b"
+region = "us-east-1"
+
+[catalog.authz]
+endpoint = "http://127.0.0.1:1"
+protocol = "{protocol}"
+entity_mode = "{entity_mode}"
+"#
+        ))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_direct_protocol_starts_only_with_claims() {
+        let e = decision_provider(&authz_config("opentdf-v2", "token"))
+            .await
+            .err()
+            .expect("token mode refused");
+        assert!(format!("{e:#}").contains("needs entity_mode"), "{e:#}");
+        for (protocol, mode) in [
+            ("opentdf-v2", "claims"),
+            ("opentdf-v2", ""),
+            ("authzen", "token"),
+        ] {
+            assert!(
+                decision_provider(&authz_config(protocol, mode))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{protocol} {mode}"
+            );
+        }
+    }
 
     #[test]
     fn the_probe_account_id_is_a_lowercase_uuid() {

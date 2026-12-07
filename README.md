@@ -175,10 +175,9 @@ environment_region = "us-east-1"
 # by the platform's decision flow today; they are forwarded for
 # forward-compatibility.
 #
-# UPGRADE NOTE: "claims" is the default. Deployments fronted by a
-# JWT-issuing IdP (not Arkavo CWTs) must set entity_mode = "token"
-# explicitly — claims mode extracts arkavo_patreon/email claims that a
-# generic JWT IdP may not mint.
+# "claims" is the default. With protocol = "opentdf-v2" the node refuses
+# to start with entity_mode = "token": its callers' tokens are CWTs, which
+# the platform would reject on every decision.
 entity_mode = "claims"
 ```
 
