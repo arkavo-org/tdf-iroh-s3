@@ -480,19 +480,18 @@ async fn put_catalog<S: TagStore>(
             {
                 Ok(verdict) => verdict,
                 Err((_, why)) => {
-                    warn!(%sub, reason = why, "Catalog publish shadow: chain refused");
+                    warn!(%hash, reason = why, "Catalog publish shadow: chain refused");
                     Verdict::Unavailable
                 }
             };
             info!(
-                %sub,
                 %hash,
                 %attribute,
                 local_permits = local.is_ok(),
                 ?verdict,
                 "Catalog publish shadow"
             );
-            log_shadow("catalog", &sub, local.is_ok(), verdict);
+            log_shadow("catalog", local.is_ok(), verdict);
             local.map_err(|(status, why)| reject(status, why.into()))?;
         }
         PublishDecisions::Pdp => {
