@@ -227,7 +227,7 @@ The first account to push a recording owns it. When the node ingests a push, it 
 
 ## Reading a catalog and downloading (viewer)
 
-1. **Find the current catalog.** `GET https://iroh.arkavo.net/v2/catalogs/<sub>` with `Authorization: Bearer <Arkavo CWT>` (see [`GET /v2/catalogs/{sub}`](#get-v2catalogssub-read-the-pointer)). A 403 `not entitled to catalog` means the viewer doesn't hold the creator's campaign: prompt them to follow it on Patreon. A viewer that knows only a campaign takes its creator from the token's `arkavo_patreon` membership (authnz-rs#128); the node has no campaign lookup.
+1. **Find the current catalog.** `GET https://iroh.arkavo.net/v2/catalogs/<sub>` with `Authorization: Bearer <Arkavo CWT>` (see [`GET /v2/catalogs/{sub}`](#get-v2catalogssub-read-the-pointer)). A 403 `not entitled to catalog` means the viewer doesn't hold the creator's attribute; its `reason` says what to offer (`patreon_membership`: prompt them to follow the campaign on Patreon; `subscription_available`: the subscription of its `creator`). A viewer that knows only a campaign takes its creator from the token's `arkavo_patreon` membership (authnz-rs#128); the node has no campaign lookup.
 2. **Fetch and verify it.**
    - Verify the bundle ([Verification](#verification)), then fetch `catalogHash` over iroh with a limit of `catalogSize`, or `GET /catalog-documents/<hash>`. Fetches by hash need no token.
    - The BLAKE3 hash of the bytes must equal `catalogHash`.
@@ -415,9 +415,12 @@ The request needs `Authorization: Bearer <Arkavo CWT>`, checked before anything 
 - **200:** the stored bundle JSON, with `ETag: "<seq>"` and `Cache-Control: private, max-age=300`: it is decided per reader, so only the caller reuses it. A publisher reads past caches, and sends the `ETag` back as `If-Match`.
 - **400:** `invalid subject`; `too many entities` for a chain over 8.
 - **401:** `token required`, `invalid token`, or an `X-Entity-Token` that doesn't verify or isn't bound to the bearer.
-- **403:** `not entitled to catalog`: the reader doesn't hold the attribute. Prompt them to follow the creator's campaign. Distinct from 404.
+- **403:** `not entitled to catalog`: the reader doesn't hold the attribute. Distinct from 404. The body says why when the platform did: `{"error":"not entitled to catalog","reason":"<reason>"}`, with no `reason` when it gave none.
+  - `reason` is one of `denied`, `device` (the decision needs a verified device: send its `X-Entity-Token`), `owner_only`, `patreon_membership` (prompt the reader to follow the creator's campaign on Patreon) or `subscription_available`. Anything else the platform sends reads as `denied`, so treat an unknown value as `denied` too.
+  - `subscription_available` also names `"creator":"<uuid>"`, the creator whose subscription is for sale: only when the envelope is under exactly `https://arkavo.net/attr/purchase/value/<sub>` and `<sub>` is a bare lowercase UUID. Otherwise the reason is `denied`.
+  - `Cache-Control: no-store`: never reuse a refusal.
 - **404:** `catalog not found`. There is no catalog, the envelope's hash is blocked, the creator has a catalog block or a `hideCatalog` suspension, or the pointer names a catalog from before envelopes. Only this 404 means "no catalog".
-- **502:** `decision unavailable` when the decision service doesn't answer or isn't configured; `key set unavailable`; `storage unavailable`.
+- **502:** `decision unavailable` when the decision service doesn't answer, isn't configured, or answers with the reason `unavailable` (with `Cache-Control: no-store`); `key set unavailable`; `storage unavailable`.
 
 ### Fetching the document over iroh
 

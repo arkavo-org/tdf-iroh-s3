@@ -6,9 +6,13 @@
 //!   evaluations to the arkavo-rs facade, found through
 //!   `/.well-known/authzen-configuration` (same origin, https only), in
 //!   batches of at most 500, pairing answers to items one-to-one.
-//! - `opentdf-v2` (rollback): [`ConnectAuthzClient`] calls the OpenTDF
-//!   authorization service (authorization.v2) over ConnectRPC's JSON
-//!   mapping (a plain HTTP POST of the proto-JSON request — no codegen).
+//! - `opentdf-v2`: [`ConnectAuthzClient`] calls the platform's OpenTDF
+//!   authorization service (authorization.v2 `GetDecisionMultiResource`)
+//!   directly, over ConnectRPC's JSON mapping (a plain HTTP POST of the
+//!   proto-JSON request — no codegen). It sends exactly what the facade
+//!   sends upstream (arkavo-rs `authzen::translate`), so the answers are
+//!   the same: the person's allowlisted claims, each device as its
+//!   DeviceCheck token alone, the environment's allowlisted claims.
 //!
 //! ## Contract (verified against the platform source)
 //!
@@ -102,8 +106,86 @@ pub struct DecisionRequest {
     pub resources: Vec<(String, Vec<String>)>,
 }
 
-/// Per-resource verdicts keyed by resource id. Missing id ⇒ treat as deny.
-pub type Decisions = HashMap<String, bool>;
+/// Why the platform denied, as it (and the facade, as `context.reason`)
+/// passes it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenyReason {
+    Unavailable,
+    Denied,
+    Device,
+    OwnerOnly,
+    PatreonMembership,
+    SubscriptionAvailable,
+}
+
+impl DenyReason {
+    /// A reason as sent; anything not listed is `Denied`.
+    pub fn parse(reason: &Value) -> Self {
+        match reason.as_str() {
+            Some("unavailable") => Self::Unavailable,
+            Some("device") => Self::Device,
+            Some("owner_only") => Self::OwnerOnly,
+            Some("patreon_membership") => Self::PatreonMembership,
+            Some("subscription_available") => Self::SubscriptionAvailable,
+            _ => Self::Denied,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::Denied => "denied",
+            Self::Device => "device",
+            Self::OwnerOnly => "owner_only",
+            Self::PatreonMembership => "patreon_membership",
+            Self::SubscriptionAvailable => "subscription_available",
+        }
+    }
+}
+
+/// One resource's answer. A permit carries no reason; a deny carries the
+/// one the PDP gave, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    pub permit: bool,
+    pub reason: Option<DenyReason>,
+}
+
+impl Decision {
+    pub const PERMIT: Self = Self {
+        permit: true,
+        reason: None,
+    };
+    pub const DENY: Self = Self {
+        permit: false,
+        reason: None,
+    };
+
+    /// `permit`, or a deny with `reason` (absent or `null`: none).
+    fn answered(permit: bool, reason: Option<&Value>) -> Self {
+        if permit {
+            return Self::PERMIT;
+        }
+        Self {
+            permit: false,
+            reason: reason.filter(|r| !r.is_null()).map(DenyReason::parse),
+        }
+    }
+}
+
+impl From<bool> for Decision {
+    fn from(permit: bool) -> Self {
+        if permit { Self::PERMIT } else { Self::DENY }
+    }
+}
+
+/// Per-resource answers keyed by resource id. Missing id ⇒ treat as deny.
+pub type Decisions = HashMap<String, Decision>;
+
+/// Whether `decisions` permit resource `id`: a missing one doesn't.
+pub fn permits(decisions: &Decisions, id: &str) -> bool {
+    decisions.get(id).is_some_and(|d| d.permit)
+}
 
 pub trait DecisionProvider: Send + Sync + 'static {
     fn decide(&self, req: DecisionRequest) -> impl Future<Output = Result<Decisions>> + Send;
@@ -163,7 +245,8 @@ impl std::str::FromStr for EntityMode {
     }
 }
 
-/// PEP↔PDP decision protocol. Default is AuthZEN; `opentdf-v2` is rollback.
+/// PEP↔PDP decision protocol: AuthZEN through the facade (the default), or
+/// the platform's authorization service directly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AuthzProtocol {
     OpentdfV2,
@@ -270,33 +353,7 @@ impl ConnectAuthzClient {
                 }
                 json!({ "token": { "ephemeralId": "pe", "jwt": pe_token } })
             }
-            EntityMode::Claims => {
-                // Every chain entity travels as Entity_Claims (an Any-wrapped
-                // Struct). The PDP resolves all of them through the ERS;
-                // CATEGORY_ENVIRONMENT entries are filtered by the decision
-                // flow today and carried for forward-compatibility.
-                let entities: Vec<Value> = req
-                    .chain
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| {
-                        let category = if e.is_subject() {
-                            "CATEGORY_SUBJECT"
-                        } else {
-                            "CATEGORY_ENVIRONMENT"
-                        };
-                        json!({
-                            "ephemeralId": format!("e{i}"),
-                            "category": category,
-                            "claims": {
-                                "@type": "type.googleapis.com/google.protobuf.Struct",
-                                "value": e.claims,
-                            },
-                        })
-                    })
-                    .collect();
-                json!({ "entityChain": { "ephemeralId": "chain", "entities": entities } })
-            }
+            EntityMode::Claims => json!({ "entityChain": platform_chain(pe, &req.chain) }),
         };
 
         Ok(json!({
@@ -306,8 +363,169 @@ impl ConnectAuthzClient {
                 "ephemeralId": id,
                 "attributeValues": { "fqns": fqns },
             })).collect::<Vec<_>>(),
+            "fulfillableObligationFqns": [],
         }))
     }
+}
+
+/// The entity chain as the facade sends it to the platform (arkavo-rs
+/// `translate::reconstruct_chain`), every entity an Any-wrapped Struct of
+/// claims: the person first (subject category, [`platform_person`]), then
+/// each device as its DeviceCheck token alone (environment category,
+/// `arkavo_device_token`), then the environment's allowlisted claims. The
+/// platform verifies a device's token itself and binds it to the person
+/// by its `iss` and `arkavo_account_id`; a device without a token (a chain
+/// read back from a publish session) is not sent, since the platform would
+/// deny a device it can't bind, and with it the whole chain.
+fn platform_chain(pe: &ChainEntity, chain: &[ChainEntity]) -> Value {
+    let mut entities = vec![claims_entity("e0", true, platform_person(pe))];
+    for token in chain
+        .iter()
+        .filter(|e| e.kind == EntityKind::Device)
+        .filter_map(|d| d.token.as_deref())
+    {
+        let id = format!("e{}", entities.len());
+        entities.push(claims_entity(
+            &id,
+            false,
+            json!({ DEVICE_TOKEN_CLAIM: token }),
+        ));
+    }
+    if let Some(env) = chain.iter().find(|e| e.kind == EntityKind::Environment) {
+        let id = format!("e{}", entities.len());
+        entities.push(claims_entity(
+            &id,
+            false,
+            allowlist_environment(&env.claims),
+        ));
+    }
+    json!({ "ephemeralId": "chain", "entities": entities })
+}
+
+/// The claim a device entity carries its DeviceCheck token under.
+const DEVICE_TOKEN_CLAIM: &str = "arkavo_device_token";
+
+fn claims_entity(ephemeral_id: &str, subject: bool, claims: Value) -> Value {
+    json!({
+        "ephemeralId": ephemeral_id,
+        "category": if subject { "CATEGORY_SUBJECT" } else { "CATEGORY_ENVIRONMENT" },
+        "claims": {
+            "@type": "type.googleapis.com/google.protobuf.Struct",
+            "value": claims,
+        },
+    })
+}
+
+/// The person's claims as the facade forwards them (arkavo-rs
+/// `translate::pe_claims`): `sub`, `iss`, a non-empty `arkavo_account_id`,
+/// `email`, the allowlisted `arkavo_patreon` and its `patreon_user_id`,
+/// and `arkavo_entitlements` filtered to the definitions the platform's
+/// sources own. Nothing else (`arkavo_roles`, `idp`, `email_verified`,
+/// `client_id` stay here). `iss` and `arkavo_account_id` go as verified:
+/// the platform binds a device to the person by comparing them exactly.
+fn platform_person(pe: &ChainEntity) -> Value {
+    let claims = &pe.claims;
+    let mut out = Map::new();
+    out.insert(
+        "sub".into(),
+        claims.get("sub").cloned().unwrap_or(Value::Null),
+    );
+    insert_claim(&mut out, claims, "iss");
+    if let Some(account) = claims
+        .get("arkavo_account_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert("arkavo_account_id".into(), json!(account));
+    }
+    insert_claim(&mut out, claims, "email");
+    if let Some(patreon) = claims.get("arkavo_patreon") {
+        let patreon = sanitize_patreon(patreon);
+        if let Some(uid) = patreon.get("patreon_user_id") {
+            out.insert("patreon_user_id".into(), uid.clone());
+        }
+        out.insert("arkavo_patreon".into(), patreon);
+    }
+    if let Some(raw) = claims.get("arkavo_entitlements") {
+        match forwarded_entitlements(raw) {
+            Ok(Some(entitlements)) => {
+                out.insert("arkavo_entitlements".into(), entitlements);
+            }
+            Ok(None) => {}
+            Err(count) => warn!(
+                count,
+                cap = MAX_FORWARDED_ENTITLEMENTS,
+                "Dropping the forwarded arkavo_entitlements: over the cap"
+            ),
+        }
+    }
+    Value::Object(out)
+}
+
+/// Over this many forwarded entitlements, none is forwarded (arkavo-rs
+/// `cwt_subject::MAX_FORWARDED_ENTITLEMENTS`).
+const MAX_FORWARDED_ENTITLEMENTS: usize = 256;
+
+/// The Patreon attribute namespace.
+const PATREON_ATTR_PREFIX: &str = "https://patreon.arkavo.com/attr/";
+
+/// The creator-publishing entitlement (the platform's `identity-core`
+/// source).
+const PUBLISH_ENTITLEMENT: &str = "https://patreon.arkavo.com/attr/arkavo-creator/value/publish";
+
+/// The per-creator attribute identity mints into an account's own tokens.
+const CREATOR_ATTR_PREFIX: &str = "https://arkavo.net/attr/creator/value/";
+
+/// `arkavo_entitlements` as the facade forwards them (arkavo-rs
+/// `cwt_subject::sanitize_patreon_entitlements`): lowercased, only
+/// `campaign/value/<digits>`, `campaign-tier/value/<digits>_<[a-z0-9-]+>`
+/// and `arkavo-creator/value/publish` under the Patreon namespace and
+/// `https://arkavo.net/attr/creator/value/<uuid>`, de-duplicated in order.
+/// `Ok(None)` for no array or nothing left; `Err(count)` over
+/// [`MAX_FORWARDED_ENTITLEMENTS`], which forwards none (never truncated).
+fn forwarded_entitlements(raw: &Value) -> Result<Option<Value>, usize> {
+    let Some(all) = raw.as_array() else {
+        return Ok(None);
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for fqn in all.iter().filter_map(Value::as_str) {
+        let fqn = fqn.to_ascii_lowercase();
+        if is_forwarded_entitlement(&fqn) && seen.insert(fqn.clone()) {
+            out.push(Value::String(fqn));
+        }
+    }
+    if out.is_empty() {
+        return Ok(None);
+    }
+    if out.len() > MAX_FORWARDED_ENTITLEMENTS {
+        return Err(out.len());
+    }
+    Ok(Some(Value::Array(out)))
+}
+
+fn is_forwarded_entitlement(fqn: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let slug = |s: &str| {
+        !s.is_empty()
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if fqn == PUBLISH_ENTITLEMENT {
+        return true;
+    }
+    if let Some(account) = fqn.strip_prefix(CREATOR_ATTR_PREFIX) {
+        return crate::catalog_metadata::is_lower_uuid(account);
+    }
+    let Some(rest) = fqn.strip_prefix(PATREON_ATTR_PREFIX) else {
+        return false;
+    };
+    if let Some(id) = rest.strip_prefix("campaign/value/") {
+        return digits(id);
+    }
+    rest.strip_prefix("campaign-tier/value/")
+        .and_then(|v| v.split_once('_'))
+        .is_some_and(|(id, s)| digits(id) && slug(s))
 }
 
 #[derive(Deserialize)]
@@ -324,6 +542,49 @@ struct ResourceDecision {
     ephemeral_resource_id: String,
     #[serde(default)]
     decision: String,
+    #[serde(default)]
+    required_obligations: Option<Value>,
+    #[serde(default)]
+    deny_reason: Option<Value>,
+}
+
+impl ResourceDecision {
+    /// A permit only as `DECISION_PERMIT` with no required obligation: the
+    /// node fulfils none, so any is a deny.
+    fn answer(&self) -> Decision {
+        let obligated = match &self.required_obligations {
+            None | Some(Value::Null) => false,
+            Some(Value::Array(a)) => !a.is_empty(),
+            Some(_) => true,
+        };
+        Decision::answered(
+            self.decision == "DECISION_PERMIT" && !obligated,
+            self.deny_reason.as_ref(),
+        )
+    }
+}
+
+/// Pair the platform's answers with the resources asked, by
+/// `ephemeralId`: one with no answer is a deny, one answered twice
+/// differently is a deny (the first reason kept), an answer for nothing
+/// asked is ignored.
+fn pair_resource_decisions(asked: &[&String], answers: &[ResourceDecision]) -> Decisions {
+    let mut decisions: Decisions = asked
+        .iter()
+        .map(|id| ((*id).clone(), Decision::DENY))
+        .collect();
+    let mut answered = std::collections::HashSet::new();
+    for a in answers {
+        let Some(slot) = decisions.get_mut(&a.ephemeral_resource_id) else {
+            continue;
+        };
+        let answer = a.answer();
+        // The first answer, or a later deny over a permit.
+        if answered.insert(a.ephemeral_resource_id.clone()) || (slot.permit && !answer.permit) {
+            *slot = answer;
+        }
+    }
+    decisions
 }
 
 impl DecisionProvider for ConnectAuthzClient {
@@ -332,6 +593,24 @@ impl DecisionProvider for ConnectAuthzClient {
             "{}/authorization.v2.AuthorizationService/GetDecisionMultiResource",
             self.endpoint
         );
+        let mut ids = std::collections::HashSet::new();
+        for (id, _) in &req.resources {
+            anyhow::ensure!(ids.insert(id), "two resources share an ephemeralId");
+        }
+        // A resource with no attribute value is denied here, never sent.
+        let (asked, unnamed): (Vec<_>, Vec<_>) =
+            req.resources.iter().partition(|(_, fqns)| !fqns.is_empty());
+        let mut decisions: Decisions = unnamed
+            .into_iter()
+            .map(|(id, _)| (id.clone(), Decision::DENY))
+            .collect();
+        if asked.is_empty() {
+            return Ok(decisions);
+        }
+        let req = DecisionRequest {
+            resources: asked.into_iter().cloned().collect(),
+            ..req
+        };
         let body = self.build_request(&req)?;
 
         let mut http_req = self
@@ -348,21 +627,18 @@ impl DecisionProvider for ConnectAuthzClient {
             .await
             .with_context(|| format!("authorization POST {url}"))?;
         if !resp.status().is_success() {
+            // Its body isn't logged: it may echo the request's claims.
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
             warn!(%status, "authorization service rejected decision request");
-            anyhow::bail!("authorization service returned {status}: {text}");
+            anyhow::bail!("authorization service returned {status}");
         }
         let parsed: MultiResourceResponse = resp
             .json()
             .await
             .context("authorization response JSON parse")?;
-
-        Ok(parsed
-            .resource_decisions
-            .into_iter()
-            .map(|d| (d.ephemeral_resource_id, d.decision == "DECISION_PERMIT"))
-            .collect())
+        let asked: Vec<&String> = req.resources.iter().map(|(id, _)| id).collect();
+        decisions.extend(pair_resource_decisions(&asked, &parsed.resource_decisions));
+        Ok(decisions)
     }
 }
 
@@ -760,9 +1036,10 @@ fn map_evaluations(
         .iter()
         .zip(evaluations)
         .map(|((id, _), e)| {
+            let reason = e.context.as_ref().and_then(|c| c.get("reason"));
             (
                 id.clone(),
-                evaluation_entitled(e.decision, e.context.as_ref()),
+                Decision::answered(evaluation_entitled(e.decision, e.context.as_ref()), reason),
             )
         })
         .collect())
@@ -780,7 +1057,7 @@ mod tests {
             Ok(req
                 .resources
                 .into_iter()
-                .map(|(id, _)| (id, false))
+                .map(|(id, _)| (id, Decision::DENY))
                 .collect())
         }
     }
@@ -793,6 +1070,7 @@ mod tests {
                 "patreon_user_id": "p-1",
                 "sub": "arkavo:u1",
                 "iss": "https://identity.test",
+                "arkavo_patreon": { "role": "patron", "patreon_user_id": "p-1" },
             }),
         }
     }
@@ -809,9 +1087,9 @@ mod tests {
         };
         let shared: SharedDecisionProvider = Arc::new(DenyAll);
         let d = shared.decide(req()).await.unwrap();
-        assert_eq!(d.get("r1"), Some(&false));
+        assert_eq!(d.get("r1"), Some(&Decision::DENY));
         let d = shared.decide_dyn(req()).await.unwrap();
-        assert_eq!(d.get("r1"), Some(&false));
+        assert_eq!(d.get("r1"), Some(&Decision::DENY));
     }
 
     fn client(mode: EntityMode) -> ConnectAuthzClient {
@@ -853,6 +1131,324 @@ mod tests {
             body["resources"][0]["attributeValues"]["fqns"][0],
             "https://p.example/attr/tier/value/gold"
         );
+    }
+
+    /// The person as the facade forwards it upstream: only the claims the
+    /// platform reads, `arkavo_patreon` allowlisted (no tokens, and
+    /// `campaign_id` only for a creator), `patreon_user_id` from it, and the
+    /// entitlements the platform's sources own.
+    #[test]
+    fn the_person_goes_as_the_facade_sends_it() {
+        let creator = "550e8400-e29b-41d4-a716-446655440000";
+        let mut person = pe("tok");
+        person.claims = json!({
+            "sub": "arkavo:u1",
+            "iss": "https://identity.test",
+            "arkavo_account_id": "acct-1",
+            "email": "a@example.com",
+            "email_verified": true,
+            "idp": "apple",
+            "arkavo_roles": ["creator"],
+            "client_id": "app",
+            "patreon_user_id": "top-level",
+            "arkavo_patreon": {
+                "role": "patron",
+                "patreon_user_id": "p-1",
+                "memberships": [{"campaign_id": "7", "tier": "gold"}],
+                "campaign_id": "7",
+                "access_token": "oauth-secret",
+            },
+            "arkavo_entitlements": [
+                "https://patreon.arkavo.com/attr/campaign/value/7",
+                "HTTPS://PATREON.ARKAVO.COM/ATTR/CAMPAIGN/VALUE/7",
+                "https://patreon.arkavo.com/attr/campaign-tier/value/7_gold-1",
+                "https://patreon.arkavo.com/attr/arkavo-creator/value/publish",
+                format!("https://arkavo.net/attr/creator/value/{creator}"),
+                "https://arkavo.net/attr/creator/value/not-a-uuid",
+                "https://patreon.arkavo.com/attr/campaign/value/x7",
+                "https://example.com/attr/other/value/v",
+            ],
+        });
+        let body = client(EntityMode::Claims)
+            .build_request(&DecisionRequest {
+                chain: vec![person],
+                action: "read".into(),
+                resource_type: ResourceType::CatalogItem,
+                resources: vec![("h".into(), vec!["https://x.example/attr/a/value/b".into()])],
+            })
+            .unwrap();
+        assert_eq!(
+            body["entityIdentifier"]["entityChain"]["entities"][0]["claims"]["value"],
+            json!({
+                "sub": "arkavo:u1",
+                "iss": "https://identity.test",
+                "arkavo_account_id": "acct-1",
+                "email": "a@example.com",
+                "patreon_user_id": "p-1",
+                "arkavo_patreon": {
+                    "role": "patron",
+                    "patreon_user_id": "p-1",
+                    "memberships": [{"campaign_id": "7", "tier": "gold"}],
+                },
+                "arkavo_entitlements": [
+                    "https://patreon.arkavo.com/attr/campaign/value/7",
+                    "https://patreon.arkavo.com/attr/campaign-tier/value/7_gold-1",
+                    "https://patreon.arkavo.com/attr/arkavo-creator/value/publish",
+                    format!("https://arkavo.net/attr/creator/value/{creator}"),
+                ],
+            })
+        );
+        assert_eq!(body["fulfillableObligationFqns"], json!([]));
+
+        // A creator keeps its campaign_id.
+        let mut creator_pe = pe("tok");
+        creator_pe.claims["arkavo_patreon"] = json!({"role": "creator", "campaign_id": "7"});
+        let value = platform_person(&creator_pe);
+        assert_eq!(
+            value["arkavo_patreon"],
+            json!({"role": "creator", "campaign_id": "7"})
+        );
+        assert!(
+            value.get("patreon_user_id").is_none(),
+            "only from arkavo_patreon"
+        );
+    }
+
+    #[test]
+    fn entitlements_over_the_cap_are_not_forwarded() {
+        let many: Vec<String> = (0..=MAX_FORWARDED_ENTITLEMENTS)
+            .map(|i| format!("https://patreon.arkavo.com/attr/campaign/value/{i}"))
+            .collect();
+        assert_eq!(
+            forwarded_entitlements(&json!(many)),
+            Err(MAX_FORWARDED_ENTITLEMENTS + 1)
+        );
+        let mut person = pe("tok");
+        person.claims["arkavo_entitlements"] = json!(many);
+        assert!(
+            platform_person(&person)
+                .get("arkavo_entitlements")
+                .is_none()
+        );
+        assert_eq!(forwarded_entitlements(&json!([])), Ok(None));
+        assert_eq!(forwarded_entitlements(&json!("not a list")), Ok(None));
+    }
+
+    /// A device goes as its DeviceCheck token alone; one without a token
+    /// isn't sent; the environment keeps only `region` and `kind`.
+    #[test]
+    fn a_device_goes_as_its_token_alone() {
+        let device = |token: Option<&str>| ChainEntity {
+            kind: EntityKind::Device,
+            token: token.map(str::to_string),
+            claims: json!({"sub": "arkavo:u1", "iss": "i", "aud": "arkavo:devicecheck", "kid": "k"}),
+        };
+        let chain = vec![
+            pe("pe-tok"),
+            device(Some("dev-1")),
+            device(None),
+            device(Some("dev-2")),
+            ChainEntity {
+                kind: EntityKind::Environment,
+                token: None,
+                claims: json!({"region": "us-east-1", "kind": "aws", "extra": 1}),
+            },
+        ];
+        let body = client(EntityMode::Claims)
+            .build_request(&DecisionRequest {
+                chain,
+                action: "publish".into(),
+                resource_type: ResourceType::Publisher,
+                resources: vec![("u1".into(), vec!["https://x.example/attr/a/value/b".into()])],
+            })
+            .unwrap();
+        let entities = &body["entityIdentifier"]["entityChain"]["entities"];
+        let claims = |i: usize| entities[i]["claims"]["value"].clone();
+        assert_eq!(entities.as_array().unwrap().len(), 4);
+        for (i, id) in ["e0", "e1", "e2", "e3"].iter().enumerate() {
+            assert_eq!(entities[i]["ephemeralId"], *id);
+        }
+        assert_eq!(entities[0]["category"], "CATEGORY_SUBJECT");
+        assert_eq!(claims(1), json!({"arkavo_device_token": "dev-1"}));
+        assert_eq!(claims(2), json!({"arkavo_device_token": "dev-2"}));
+        assert_eq!(claims(3), json!({"region": "us-east-1", "kind": "aws"}));
+        for i in 1..4 {
+            assert_eq!(entities[i]["category"], "CATEGORY_ENVIRONMENT");
+        }
+    }
+
+    fn answer(id: &str, decision: &str, extra: Value) -> ResourceDecision {
+        let mut v = json!({"ephemeralResourceId": id, "decision": decision});
+        if let (Some(v), Some(extra)) = (v.as_object_mut(), extra.as_object()) {
+            v.extend(extra.clone());
+        }
+        serde_json::from_value(v).unwrap()
+    }
+
+    /// A permit only as `DECISION_PERMIT` with no obligation; a deny keeps
+    /// the platform's reason; nothing back, or a second answer that
+    /// denies, is a deny.
+    #[test]
+    fn answers_pair_with_what_was_asked() {
+        let ids: Vec<String> = ["a", "b", "c", "d", "e", "f"].map(String::from).into();
+        let asked: Vec<&String> = ids.iter().collect();
+        let d = pair_resource_decisions(
+            &asked,
+            &[
+                answer("a", "DECISION_PERMIT", json!({})),
+                answer(
+                    "b",
+                    "DECISION_PERMIT",
+                    json!({"requiredObligations": ["https://o.example/obl/x/value/y"]}),
+                ),
+                answer(
+                    "c",
+                    "DECISION_DENY",
+                    json!({"denyReason": "patreon_membership"}),
+                ),
+                answer("d", "DECISION_DENY", json!({"denyReason": "something new"})),
+                answer("e", "DECISION_PERMIT", json!({"requiredObligations": []})),
+                answer("e", "DECISION_DENY", json!({})),
+                answer("zz", "DECISION_PERMIT", json!({})),
+            ],
+        );
+        assert_eq!(d["a"], Decision::PERMIT);
+        assert_eq!(d["b"], Decision::DENY);
+        assert_eq!(
+            d["c"],
+            Decision {
+                permit: false,
+                reason: Some(DenyReason::PatreonMembership)
+            }
+        );
+        assert_eq!(d["d"].reason, Some(DenyReason::Denied));
+        assert_eq!(d["e"], Decision::DENY);
+        assert_eq!(d["f"], Decision::DENY, "no answer");
+        assert!(!d.contains_key("zz"));
+        // A permit carries no reason.
+        let d = pair_resource_decisions(
+            &asked[..1],
+            &[answer(
+                "a",
+                "DECISION_PERMIT",
+                json!({"denyReason": "denied"}),
+            )],
+        );
+        assert_eq!(d["a"], Decision::PERMIT);
+    }
+
+    /// One request to the platform: only the resources with an attribute
+    /// value, never two with one `ephemeralId`; its error never carries
+    /// the platform's body.
+    #[tokio::test]
+    async fn the_direct_client_asks_only_named_resources() {
+        use axum::routing::post;
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let status = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let app = {
+            let seen = seen.clone();
+            let status = status.clone();
+            axum::Router::new().route(
+                "/authorization.v2.AuthorizationService/GetDecisionMultiResource",
+                post(move |axum::Json(body): axum::Json<Value>| {
+                    let seen = seen.clone();
+                    let status = status.load(std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        use axum::response::IntoResponse;
+                        seen.lock().unwrap().push(body.clone());
+                        let decisions: Vec<Value> = body["resources"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|r| {
+                                json!({
+                                    "ephemeralResourceId": r["ephemeralId"],
+                                    "decision": "DECISION_PERMIT",
+                                })
+                            })
+                            .collect();
+                        (
+                            axum::http::StatusCode::from_u16(status).unwrap(),
+                            axum::Json(json!({
+                                "resourceDecisions": decisions,
+                                "echo": "a@example.com",
+                            })),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = ConnectAuthzClient::new(base, ServiceCredential::None, EntityMode::Claims);
+        let req = |resources: Vec<(&str, Vec<&str>)>| DecisionRequest {
+            chain: vec![pe("tok")],
+            action: "read".into(),
+            resource_type: ResourceType::CatalogItem,
+            resources: resources
+                .into_iter()
+                .map(|(id, fqns)| (id.to_string(), fqns.into_iter().map(String::from).collect()))
+                .collect(),
+        };
+        let fqn = "https://x.example/attr/a/value/b";
+
+        let d = client
+            .decide(req(vec![("named", vec![fqn]), ("unnamed", vec![])]))
+            .await
+            .unwrap();
+        assert_eq!(d["named"], Decision::PERMIT);
+        assert_eq!(d["unnamed"], Decision::DENY);
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(
+                seen[0]["resources"],
+                json!([{"ephemeralId": "named", "attributeValues": {"fqns": [fqn]}}])
+            );
+        }
+
+        // Nothing named: nothing asked.
+        let d = client.decide(req(vec![("unnamed", vec![])])).await.unwrap();
+        assert_eq!(d["unnamed"], Decision::DENY);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        assert!(
+            client
+                .decide(req(vec![("same", vec![fqn]), ("same", vec![fqn])]))
+                .await
+                .is_err()
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+
+        status.store(403, std::sync::atomic::Ordering::SeqCst);
+        let err = client
+            .decide(req(vec![("named", vec![fqn])]))
+            .await
+            .unwrap_err();
+        assert!(!format!("{err:#}").contains("example.com"), "{err:#}");
+    }
+
+    #[test]
+    fn the_facade_reason_comes_through() {
+        let res = vec![("a".to_string(), vec![]), ("b".to_string(), vec![])];
+        let entry = |decision: bool, context: Value| EvaluationEntry {
+            decision,
+            context: Some(context),
+        };
+        let d = map_evaluations(
+            &res,
+            &[
+                entry(false, json!({"reason": "subscription_available"})),
+                entry(true, json!({"reason": "denied"})),
+            ],
+        )
+        .unwrap();
+        assert_eq!(d["a"].reason, Some(DenyReason::SubscriptionAvailable));
+        assert_eq!(d["b"], Decision::PERMIT);
+        let d = map_evaluations(&res[..1], &[entry(false, json!({}))]).unwrap();
+        assert_eq!(d["a"], Decision::DENY);
     }
 
     #[test]
@@ -1233,7 +1829,7 @@ mod tests {
         let client = AuthZenClient::new(base, ServiceCredential::None);
         let d = client.decide(many(1_201)).await.unwrap();
         assert_eq!(d.len(), 1_201);
-        assert!(d.values().all(|&v| v));
+        assert!(d.values().all(|v| v.permit));
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 3);
     }
 
@@ -1341,7 +1937,7 @@ mod tests {
             context: None,
         };
         let d = map_evaluations(&res, &[yes(), yes()]).unwrap();
-        assert_eq!((d["a"], d["b"]), (true, true));
+        assert!(d["a"].permit && d["b"].permit);
         assert!(map_evaluations(&res, &[yes()]).is_err());
         assert!(map_evaluations(&res, &[yes(), yes(), yes()]).is_err());
     }

@@ -295,7 +295,7 @@ fn is_identifier(s: &str) -> bool {
 }
 
 /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in lowercase hex.
-fn is_lower_uuid(s: &str) -> bool {
+pub(crate) fn is_lower_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',

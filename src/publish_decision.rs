@@ -131,7 +131,7 @@ impl PublishDecider {
             resources: vec![(sub.to_string(), vec![self.entitlement.clone()])],
         };
         match provider.decide_dyn(req).await {
-            Ok(d) if d.get(sub).copied().unwrap_or(false) => Verdict::Permit,
+            Ok(d) if crate::authz::permits(&d, sub) => Verdict::Permit,
             Ok(_) => Verdict::Deny,
             Err(e) => {
                 warn!(%sub, error = %e, "Publish decision failed");
@@ -176,7 +176,7 @@ mod tests {
             Ok(req
                 .resources
                 .iter()
-                .map(|(id, _)| (id.clone(), self.permit))
+                .map(|(id, _)| (id.clone(), self.permit.into()))
                 .collect())
         }
     }

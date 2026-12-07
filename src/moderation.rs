@@ -3181,7 +3181,7 @@ mod tests {
             Ok(req
                 .resources
                 .into_iter()
-                .map(|(id, _)| (id, answer == PERMIT))
+                .map(|(id, _)| (id, (answer == PERMIT).into()))
                 .collect())
         }
     }
