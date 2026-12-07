@@ -71,11 +71,24 @@ fn in_conflict<E>(e: &SdkError<E>) -> bool {
 /// is sent again after each of [`CONFLICT_BACKOFF`]'s pauses; a 409 on
 /// the last attempt is `Err` (the outcome is unknown), never `Ok(false)`.
 /// Any other error is `Err` at once. `what` is the error's context.
-async fn send_conditional<T, E, F, Fut>(
+async fn send_conditional<T, E, F, Fut>(what: &str, condition: Condition, send: F) -> Result<bool>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, SdkError<E>>>,
+    E: std::error::Error + ProvideErrorMetadata + Send + Sync + 'static,
+{
+    Ok(send_conditional_output(what, condition, send)
+        .await?
+        .is_some())
+}
+
+/// [`send_conditional`], with S3's answer to the write that won: `None`
+/// when it lost.
+async fn send_conditional_output<T, E, F, Fut>(
     what: &str,
     condition: Condition,
     mut send: F,
-) -> Result<bool>
+) -> Result<Option<T>>
 where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, SdkError<E>>>,
@@ -84,8 +97,8 @@ where
     let mut pauses = CONFLICT_BACKOFF.iter();
     loop {
         match send().await {
-            Ok(_) => return Ok(true),
-            Err(e) if lost_condition(&e, condition) => return Ok(false),
+            Ok(output) => return Ok(Some(output)),
+            Err(e) if lost_condition(&e, condition) => return Ok(None),
             Err(e) if in_conflict(&e) => match pauses.next() {
                 Some(pause) => tokio::time::sleep(*pause).await,
                 None => {
@@ -1117,6 +1130,35 @@ impl ObjectStore for S3Client {
         }
     }
 
+    async fn get_versioned(&self, key: &str) -> Result<Option<(Bytes, String)>> {
+        match self
+            .client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(self.object_key(key))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let version = resp
+                    .version_id()
+                    .with_context(|| {
+                        format!("S3 read {key} with no version ID: is the bucket versioned?")
+                    })?
+                    .to_string();
+                let body = resp
+                    .body
+                    .collect()
+                    .await
+                    .with_context(|| format!("Failed to read {key} from S3"))?
+                    .into_bytes();
+                Ok(Some((body, version)))
+            }
+            Err(e) if e.as_service_error().is_some_and(|se| se.is_no_such_key()) => Ok(None),
+            Err(e) => Err(anyhow::Error::new(e).context(format!("Failed to GET {key} from S3"))),
+        }
+    }
+
     async fn head_owner(&self, key: &str) -> Result<Option<Option<String>>> {
         match self
             .client
@@ -1164,6 +1206,31 @@ impl ObjectStore for S3Client {
             },
         )
         .await
+    }
+
+    async fn create_versioned(&self, key: &str, body: Bytes) -> Result<Option<String>> {
+        let object_key = self.object_key(key);
+        let written = send_conditional_output(
+            &format!("Failed to create {key} in S3"),
+            Condition::IfNoneMatch,
+            || {
+                self.client
+                    .put_object()
+                    .bucket(&self.bucket)
+                    .key(&object_key)
+                    .if_none_match("*")
+                    .body(body.clone().into())
+                    .send()
+            },
+        )
+        .await?;
+        written
+            .map(|output| {
+                output.version_id().map(str::to_string).with_context(|| {
+                    format!("S3 wrote {key} with no version ID: is the bucket versioned?")
+                })
+            })
+            .transpose()
     }
 
     /// Call 12: list `key`'s versions with `key` as the prefix, keep exact

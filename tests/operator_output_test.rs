@@ -9,15 +9,29 @@ use axum::response::IntoResponse;
 const ACCESS_KEY_ID: &str = "AKIDOPERATOROUTPUTTEST";
 const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
-/// A loopback S3 holding no object: every GET is 404 `NoSuchKey`.
+/// A loopback S3 holding no object: every GET is 404 `NoSuchKey`, a
+/// version listing is empty, and a PUT (the deletion lease) is taken as
+/// version `v1` and kept nowhere.
 async fn empty_s3() -> String {
-    let app = axum::Router::new().fallback(|| async {
-        (
-            StatusCode::NOT_FOUND,
-            "<Error><Code>NoSuchKey</Code><Message>none</Message></Error>",
-        )
-            .into_response()
-    });
+    let app = axum::Router::new().fallback(
+        |method: axum::http::Method, uri: axum::http::Uri| async move {
+            if method == axum::http::Method::PUT {
+                return (StatusCode::OK, [("x-amz-version-id", "v1")], "").into_response();
+            }
+            if uri.query().is_some_and(|q| q.contains("versions")) {
+                return (
+                    StatusCode::OK,
+                    "<ListVersionsResult><IsTruncated>false</IsTruncated></ListVersionsResult>",
+                )
+                    .into_response();
+            }
+            (
+                StatusCode::NOT_FOUND,
+                "<Error><Code>NoSuchKey</Code><Message>none</Message></Error>",
+            )
+                .into_response()
+        },
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.ok() });

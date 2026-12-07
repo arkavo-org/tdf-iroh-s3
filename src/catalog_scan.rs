@@ -444,6 +444,18 @@ mod tests {
             self.inner.list_versions(prefix).await
         }
 
+        async fn get_versioned(&self, key: &str) -> anyhow::Result<Option<(bytes::Bytes, String)>> {
+            self.inner.get_versioned(key).await
+        }
+
+        async fn create_versioned(
+            &self,
+            key: &str,
+            body: bytes::Bytes,
+        ) -> anyhow::Result<Option<String>> {
+            self.inner.create_versioned(key, body).await
+        }
+
         async fn head_owner(&self, key: &str) -> anyhow::Result<Option<Option<String>>> {
             self.inner.head_owner(key).await
         }
