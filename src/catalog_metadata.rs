@@ -402,6 +402,30 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// RUSTSEC-2026-0650 (serde_json < 1.0.157): the advisory's nested
+    /// payload parses, or fails to, without overflowing the stack.
+    #[test]
+    fn the_rustsec_2026_0650_payload_does_not_overflow() {
+        use base64::Engine as _;
+        let mut nested = "1".to_string();
+        for _ in 0..400 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let _ = serde_json::from_str::<Value>(&nested);
+        let policy = base64::engine::general_purpose::STANDARD.encode(&nested);
+        let manifest = serde_json::to_vec(&json!({
+            "encryptionInformation": {
+                "policy": policy,
+                "keyAccess": [{ "url": "https://kas.example" }],
+            },
+        }))
+        .unwrap();
+        let _ = read_manifest(&manifest);
+    }
+
     fn policy_json(fqns: &[&str]) -> String {
         use opentdf::prelude::*;
         let mut builder = PolicyBuilder::new().id_auto().dissemination(["t@test"]);
