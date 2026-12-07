@@ -418,7 +418,10 @@ async fn main() -> Result<()> {
         config.publishing.entitlement.clone(),
         environment.clone(),
     )?);
-    info!("Publish decisions: {:?}", config.publishing.decisions);
+    info!(
+        "Publish decisions: {:?}; catalog publish decisions: {:?}",
+        config.publishing.decisions, config.publishing.catalog_decisions
+    );
     if decider.asks() && !config.publishing.required {
         tracing::warn!(
             "[publishing] decisions = {:?} has no effect while required = false",
