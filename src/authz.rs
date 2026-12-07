@@ -565,10 +565,13 @@ impl ResourceDecision {
 }
 
 /// Pair the platform's answers with the resources asked, by
-/// `ephemeralId`: one with no answer is a deny, one answered twice
-/// differently is a deny (the first reason kept), an answer for nothing
-/// asked is ignored.
-fn pair_resource_decisions(asked: &[&String], answers: &[ResourceDecision]) -> Decisions {
+/// `ephemeralId`: one answered twice differently is a deny (the first
+/// reason kept), an answer for nothing asked is ignored. A resource asked
+/// and not answered, or answered neither permit nor deny (an unset
+/// decision, or fields under other names), is an error: no decision, not
+/// a deny, so a response the node can't read fails as unavailable instead
+/// of refusing everyone as not entitled.
+fn pair_resource_decisions(asked: &[&String], answers: &[ResourceDecision]) -> Result<Decisions> {
     let mut decisions: Decisions = asked
         .iter()
         .map(|id| ((*id).clone(), Decision::DENY))
@@ -578,13 +581,23 @@ fn pair_resource_decisions(asked: &[&String], answers: &[ResourceDecision]) -> D
         let Some(slot) = decisions.get_mut(&a.ephemeral_resource_id) else {
             continue;
         };
+        anyhow::ensure!(
+            matches!(a.decision.as_str(), "DECISION_PERMIT" | "DECISION_DENY"),
+            "the platform answered a resource with no decision"
+        );
         let answer = a.answer();
         // The first answer, or a later deny over a permit.
         if answered.insert(a.ephemeral_resource_id.clone()) || (slot.permit && !answer.permit) {
             *slot = answer;
         }
     }
-    decisions
+    anyhow::ensure!(
+        answered.len() == decisions.len(),
+        "the platform answered {} of {} resources",
+        answered.len(),
+        decisions.len()
+    );
+    Ok(decisions)
 }
 
 impl DecisionProvider for ConnectAuthzClient {
@@ -637,7 +650,7 @@ impl DecisionProvider for ConnectAuthzClient {
             .await
             .context("authorization response JSON parse")?;
         let asked: Vec<&String> = req.resources.iter().map(|(id, _)| id).collect();
-        decisions.extend(pair_resource_decisions(&asked, &parsed.resource_decisions));
+        decisions.extend(pair_resource_decisions(&asked, &parsed.resource_decisions)?);
         Ok(decisions)
     }
 }
@@ -1286,11 +1299,10 @@ mod tests {
     }
 
     /// A permit only as `DECISION_PERMIT` with no obligation; a deny keeps
-    /// the platform's reason; nothing back, or a second answer that
-    /// denies, is a deny.
+    /// the platform's reason; a second answer that denies is a deny.
     #[test]
     fn answers_pair_with_what_was_asked() {
-        let ids: Vec<String> = ["a", "b", "c", "d", "e", "f"].map(String::from).into();
+        let ids: Vec<String> = ["a", "b", "c", "d", "e"].map(String::from).into();
         let asked: Vec<&String> = ids.iter().collect();
         let d = pair_resource_decisions(
             &asked,
@@ -1311,7 +1323,8 @@ mod tests {
                 answer("e", "DECISION_DENY", json!({})),
                 answer("zz", "DECISION_PERMIT", json!({})),
             ],
-        );
+        )
+        .unwrap();
         assert_eq!(d["a"], Decision::PERMIT);
         assert_eq!(d["b"], Decision::DENY);
         assert_eq!(
@@ -1323,7 +1336,6 @@ mod tests {
         );
         assert_eq!(d["d"].reason, Some(DenyReason::Denied));
         assert_eq!(d["e"], Decision::DENY);
-        assert_eq!(d["f"], Decision::DENY, "no answer");
         assert!(!d.contains_key("zz"));
         // A permit carries no reason.
         let d = pair_resource_decisions(
@@ -1333,8 +1345,37 @@ mod tests {
                 "DECISION_PERMIT",
                 json!({"denyReason": "denied"}),
             )],
-        );
+        )
+        .unwrap();
         assert_eq!(d["a"], Decision::PERMIT);
+    }
+
+    /// A response the node can't read is no decision, never a deny: a
+    /// resource left unanswered, an empty response, an answer with no
+    /// decision or under another id.
+    #[test]
+    fn an_unanswered_resource_is_no_decision() {
+        let ids: Vec<String> = ["a", "b"].map(String::from).into();
+        let asked: Vec<&String> = ids.iter().collect();
+        let deny = |id| answer(id, "DECISION_DENY", json!({}));
+        for (why, answers) in [
+            ("one unanswered", vec![deny("a")]),
+            ("nothing back", vec![]),
+            ("another id", vec![deny("a"), deny("zz")]),
+            (
+                "no decision",
+                vec![deny("a"), answer("b", "", json!({"denyReason": "denied"}))],
+            ),
+            (
+                "unspecified",
+                vec![deny("a"), answer("b", "DECISION_UNSPECIFIED", json!({}))],
+            ),
+        ] {
+            assert!(pair_resource_decisions(&asked, &answers).is_err(), "{why}");
+        }
+        let missing: ResourceDecision = serde_json::from_value(json!({"resourceId": "b"})).unwrap();
+        assert!(pair_resource_decisions(&asked, &[deny("a"), missing]).is_err());
+        assert!(pair_resource_decisions(&asked, &[deny("a"), deny("b")]).is_ok());
     }
 
     /// One request to the platform: only the resources with an attribute
