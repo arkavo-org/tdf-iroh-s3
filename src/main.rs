@@ -123,7 +123,9 @@ enum Command {
     /// `tdf-iroh-s3-probe` under `[http] expected_issuer`, with the node's
     /// environment. Prints `permit`, or `deny` and the reason; a deny is
     /// the expected answer and shows the round trip works. Exits 1 if the
-    /// service doesn't answer. Prints no token or claim.
+    /// service doesn't answer. Prints no token or claim. With --account-id
+    /// the person also carries that `arkavo_account_id`, for a grant to
+    /// every signed-in person: use an id no account has.
     ProbeDecision {
         /// The action asked: `read` (catalog reads) or `publish`.
         #[arg(long, default_value = "read")]
@@ -131,7 +133,25 @@ enum Command {
         /// The attribute value FQN the resource carries.
         #[arg(long)]
         fqn: String,
+        /// An `arkavo_account_id` for the synthetic person: a lowercase
+        /// UUID that identity never assigns.
+        #[arg(long, value_parser = lower_uuid)]
+        account_id: Option<String>,
     },
+}
+
+/// A lowercase hyphenated UUID, for `--account-id`.
+fn lower_uuid(s: &str) -> Result<String, String> {
+    let groups: Vec<&str> = s.split('-').collect();
+    let shaped = groups.iter().map(|g| g.len()).eq([8, 4, 4, 4, 12])
+        && groups
+            .iter()
+            .all(|g| g.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+    if shaped {
+        Ok(s.to_string())
+    } else {
+        Err("not a lowercase UUID".into())
+    }
 }
 
 /// `claim-owners`: one line per claim and per conflict, then counts.
@@ -356,8 +376,12 @@ async fn main() -> Result<()> {
             all,
             reason,
         }) => return request_deletion(&config, &subject, &hash, all, &reason).await,
-        Some(Command::ProbeDecision { action, fqn }) => {
-            return probe_decision(&config, &action, &fqn).await;
+        Some(Command::ProbeDecision {
+            action,
+            fqn,
+            account_id,
+        }) => {
+            return probe_decision(&config, &action, &fqn, account_id.as_deref()).await;
         }
         None => {}
     }
@@ -658,20 +682,29 @@ fn environment_entity(authz: &AuthzConfig) -> Option<serde_json::Value> {
 }
 
 /// `probe-decision`: one decision for a synthetic person, as the node asks.
-async fn probe_decision(config: &Config, action: &str, fqn: &str) -> Result<()> {
+async fn probe_decision(
+    config: &Config,
+    action: &str,
+    fqn: &str,
+    account_id: Option<&str>,
+) -> Result<()> {
     use tdf_iroh_s3::authz::{
         ChainEntity, DecisionProvider, DecisionRequest, EntityKind, ResourceType,
     };
     let provider = decision_provider(config)
         .await?
         .context("[catalog.authz] endpoint unset: no decision service to ask")?;
+    let mut person = serde_json::json!({
+        "sub": "tdf-iroh-s3-probe",
+        "iss": config.http.expected_issuer,
+    });
+    if let Some(id) = account_id {
+        person["arkavo_account_id"] = id.into();
+    }
     let mut chain = vec![ChainEntity {
         kind: EntityKind::Subject,
         token: None,
-        claims: serde_json::json!({
-            "sub": "tdf-iroh-s3-probe",
-            "iss": config.http.expected_issuer,
-        }),
+        claims: person,
     }];
     if let Some(env) = environment_entity(&config.catalog.authz) {
         chain.push(ChainEntity {
@@ -782,4 +815,26 @@ async fn decision_provider(config: &Config) -> Result<Option<SharedDecisionProvi
         }
     };
     Ok(Some(provider))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::lower_uuid;
+
+    #[test]
+    fn the_probe_account_id_is_a_lowercase_uuid() {
+        let id = "b8cbfee1-c842-44b6-953a-d6af4f843b6c";
+        assert_eq!(lower_uuid(id).as_deref(), Ok(id));
+        for bad in [
+            "",
+            "B8CBFEE1-C842-44B6-953A-D6AF4F843B6C",
+            "arkavo:b8cbfee1-c842-44b6-953a-d6af4f843b6c",
+            "b8cbfee1c84244b6953ad6af4f843b6c",
+            "b8cbfee1-c842-44b6-953a-d6af4f843b6",
+            "b8cbfee1-c842-44b6-953a-d6af4f843b6g",
+            "b8cbfee1-c842-44b6-953a-d6af4f843b6c-",
+        ] {
+            assert!(lower_uuid(bad).is_err(), "{bad}");
+        }
+    }
 }
