@@ -1054,6 +1054,7 @@ impl<S: TagStore> V2State<S> {
             Ok(verdicts) => {
                 let decision = verdicts.get(hash).copied().unwrap_or(Decision::DENY);
                 if decision.permit {
+                    info!(%hash, "Catalog read permitted");
                     return Ok(());
                 }
                 let reason = decision.reason.map(DenyReason::as_str);

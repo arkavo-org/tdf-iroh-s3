@@ -114,6 +114,24 @@ enum Command {
         #[arg(long)]
         reason: String,
     },
+    /// Ask the decision service one question as the node would, for a
+    /// synthetic person with no entitlements
+    ///
+    /// Builds the node's decision client from `[catalog.authz]` (its
+    /// protocol and service credential, the secret from SSM as at start)
+    /// and asks `--action` on one resource carrying `--fqn`, for a person
+    /// `tdf-iroh-s3-probe` under `[http] expected_issuer`, with the node's
+    /// environment. Prints `permit`, or `deny` and the reason; a deny is
+    /// the expected answer and shows the round trip works. Exits 1 if the
+    /// service doesn't answer. Prints no token or claim.
+    ProbeDecision {
+        /// The action asked: `read` (catalog reads) or `publish`.
+        #[arg(long, default_value = "read")]
+        action: String,
+        /// The attribute value FQN the resource carries.
+        #[arg(long)]
+        fqn: String,
+    },
 }
 
 /// `claim-owners`: one line per claim and per conflict, then counts.
@@ -338,6 +356,9 @@ async fn main() -> Result<()> {
             all,
             reason,
         }) => return request_deletion(&config, &subject, &hash, all, &reason).await,
+        Some(Command::ProbeDecision { action, fqn }) => {
+            return probe_decision(&config, &action, &fqn).await;
+        }
         None => {}
     }
     info!(
@@ -631,6 +652,52 @@ fn environment_entity(authz: &AuthzConfig) -> Option<serde_json::Value> {
         "kind": "environment",
         "region": authz.environment_region,
     }))
+}
+
+/// `probe-decision`: one decision for a synthetic person, as the node asks.
+async fn probe_decision(config: &Config, action: &str, fqn: &str) -> Result<()> {
+    use tdf_iroh_s3::authz::{
+        ChainEntity, DecisionProvider, DecisionRequest, EntityKind, ResourceType,
+    };
+    let provider = decision_provider(config)
+        .await?
+        .context("[catalog.authz] endpoint unset: no decision service to ask")?;
+    let mut chain = vec![ChainEntity {
+        kind: EntityKind::Subject,
+        token: None,
+        claims: serde_json::json!({
+            "sub": "tdf-iroh-s3-probe",
+            "iss": config.http.expected_issuer,
+        }),
+    }];
+    if let Some(env) = environment_entity(&config.catalog.authz) {
+        chain.push(ChainEntity {
+            kind: EntityKind::Environment,
+            token: None,
+            claims: env,
+        });
+    }
+    let req = DecisionRequest {
+        chain,
+        action: action.to_string(),
+        resource_type: ResourceType::CatalogItem,
+        resources: vec![("probe".to_string(), vec![fqn.to_string()])],
+    };
+    let decisions = provider
+        .decide(req)
+        .await
+        .context("the decision service didn't answer")?;
+    match decisions.get("probe") {
+        Some(d) if d.permit => println!("permit"),
+        Some(d) => println!(
+            "deny{}",
+            d.reason
+                .map(|r| format!(" reason={}", r.as_str()))
+                .unwrap_or_default()
+        ),
+        None => anyhow::bail!("the decision service answered nothing for the resource"),
+    }
+    Ok(())
 }
 
 /// The decision service client from `[catalog.authz]`, or `None` when no
