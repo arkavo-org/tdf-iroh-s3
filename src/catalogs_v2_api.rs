@@ -1807,6 +1807,14 @@ mod tests {
             not_entitled(sale, &owner.to_uppercase(), &purchase.to_uppercase()),
             denied
         );
+        // Any other attribute names no creator, the creator's own official
+        // value included.
+        let official = format!("https://arkavo.net/attr/official/value/{owner}");
+        assert_eq!(not_entitled(sale, owner, &official), denied);
+        assert_eq!(
+            not_entitled(Some(DenyReason::PatreonMembership), owner, &official),
+            json!({"error": "not entitled to catalog", "reason": "patreon_membership"})
+        );
     }
 
     #[tokio::test]

@@ -605,6 +605,7 @@ mod tests {
     #[test]
     fn any_one_attribute_value_has_an_envelopes_shape() {
         let purchase = format!("https://arkavo.net/attr/purchase/value/{SUB}");
+        let official = format!("https://arkavo.net/attr/official/value/{SUB}");
         let creator = format!("{CREATOR_FQN_PREFIX}someone-else");
         let longest = format!(
             "https://example.com/attr/{}/value/{}",
@@ -614,6 +615,7 @@ mod tests {
         for fqn in [
             CAMPAIGN,
             purchase.as_str(),
+            official.as_str(),
             creator.as_str(),
             "https://example.com/attr/a/value/b",
             "https://patreon.arkavo.com/attr/campaign-tier/value/13167240_supporter",
@@ -624,6 +626,7 @@ mod tests {
         }
         // The purchase value isn't this node's to allow: the platform decides.
         assert!(!locally_allowed(&purchase, SUB));
+        assert!(!locally_allowed(&official, SUB));
         let long = format!(
             "https://example.com/attr/a/value/{}",
             "v".repeat(MAX_FQN_BYTES)
