@@ -170,8 +170,10 @@ pub struct AuthzConfig {
     #[serde(default)]
     pub entity_mode: String,
     /// Decision protocol: `"authzen"` (default, AuthZEN Access Evaluations
-    /// after well-known discovery) or `"opentdf-v2"` (ConnectRPC JSON
-    /// GetDecisionMultiResource). `opentdf-v2` is rollback only.
+    /// through the facade, after well-known discovery) or `"opentdf-v2"`
+    /// (the platform's authorization service directly: ConnectRPC JSON
+    /// `GetDecisionMultiResource`, sending what the facade sends upstream;
+    /// `entity_mode` must be `claims`).
     #[serde(default = "default_authz_protocol")]
     pub protocol: String,
 }

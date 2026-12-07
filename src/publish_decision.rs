@@ -131,10 +131,10 @@ impl PublishDecider {
             resources: vec![(sub.to_string(), vec![self.entitlement.clone()])],
         };
         match provider.decide_dyn(req).await {
-            Ok(d) if d.get(sub).copied().unwrap_or(false) => Verdict::Permit,
+            Ok(d) if crate::authz::permits(&d, sub) => Verdict::Permit,
             Ok(_) => Verdict::Deny,
             Err(e) => {
-                warn!(%sub, error = %e, "Publish decision failed");
+                warn!(error = %e, "Publish decision failed");
                 Verdict::Unavailable
             }
         }
@@ -142,15 +142,20 @@ impl PublishDecider {
 }
 
 /// Log a shadow decision that disagrees with the enforced local one.
-pub fn log_shadow(on: &'static str, sub: &str, local_permits: bool, pdp: Verdict) {
+pub fn log_shadow(on: &'static str, local_permits: bool, pdp: Verdict) {
     let agrees = matches!(
         (local_permits, pdp),
         (true, Verdict::Permit) | (false, Verdict::Deny)
     );
     if agrees {
-        info!(on, %sub, ?pdp, "Publish decision shadow: agrees");
+        info!(on, ?pdp, "Publish decision shadow: agrees");
     } else {
-        warn!(on, %sub, local_permits, ?pdp, "Publish decision shadow: disagrees");
+        warn!(
+            on,
+            local_permits,
+            ?pdp,
+            "Publish decision shadow: disagrees"
+        );
     }
 }
 
@@ -176,7 +181,7 @@ mod tests {
             Ok(req
                 .resources
                 .iter()
-                .map(|(id, _)| (id.clone(), self.permit))
+                .map(|(id, _)| (id.clone(), self.permit.into()))
                 .collect())
         }
     }

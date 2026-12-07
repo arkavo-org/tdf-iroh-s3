@@ -295,7 +295,7 @@ fn is_identifier(s: &str) -> bool {
 }
 
 /// `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` in lowercase hex.
-fn is_lower_uuid(s: &str) -> bool {
+pub(crate) fn is_lower_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
@@ -401,6 +401,30 @@ mod tests {
     use super::test_support::*;
     use super::*;
     use serde_json::json;
+
+    /// RUSTSEC-2026-0650 (serde_json < 1.0.157): the advisory's nested
+    /// payload parses, or fails to, without overflowing the stack.
+    #[test]
+    fn the_rustsec_2026_0650_payload_does_not_overflow() {
+        use base64::Engine as _;
+        let mut nested = "1".to_string();
+        for _ in 0..400 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let _ = serde_json::from_str::<Value>(&nested);
+        let policy = base64::engine::general_purpose::STANDARD.encode(&nested);
+        let manifest = serde_json::to_vec(&json!({
+            "encryptionInformation": {
+                "policy": policy,
+                "keyAccess": [{ "url": "https://kas.example" }],
+            },
+        }))
+        .unwrap();
+        let _ = read_manifest(&manifest);
+    }
 
     fn policy_json(fqns: &[&str]) -> String {
         use opentdf::prelude::*;
@@ -605,6 +629,7 @@ mod tests {
     #[test]
     fn any_one_attribute_value_has_an_envelopes_shape() {
         let purchase = format!("https://arkavo.net/attr/purchase/value/{SUB}");
+        let official = format!("https://arkavo.net/attr/official/value/{SUB}");
         let creator = format!("{CREATOR_FQN_PREFIX}someone-else");
         let longest = format!(
             "https://example.com/attr/{}/value/{}",
@@ -614,6 +639,7 @@ mod tests {
         for fqn in [
             CAMPAIGN,
             purchase.as_str(),
+            official.as_str(),
             creator.as_str(),
             "https://example.com/attr/a/value/b",
             "https://patreon.arkavo.com/attr/campaign-tier/value/13167240_supporter",
@@ -624,6 +650,7 @@ mod tests {
         }
         // The purchase value isn't this node's to allow: the platform decides.
         assert!(!locally_allowed(&purchase, SUB));
+        assert!(!locally_allowed(&official, SUB));
         let long = format!(
             "https://example.com/attr/a/value/{}",
             "v".repeat(MAX_FQN_BYTES)

@@ -1030,11 +1030,11 @@ impl PublishPolicy {
                 let verdict = match &chain {
                     Ok(chain) => self.decider.ask(chain).await,
                     Err((_, reason)) => {
-                        warn!(sub = %claims.sub, reason, "Publish decision shadow: chain refused");
+                        warn!(reason, "Publish decision shadow: chain refused");
                         Verdict::Unavailable
                     }
                 };
-                log_shadow("publisher", &claims.sub, local.is_ok(), verdict);
+                log_shadow("publisher", local.is_ok(), verdict);
                 local.map_err(|(status, reason)| refuse(status, reason))?;
                 // Only a session the decision service permitted keeps its
                 // chain: after a switch to `pdp`, the only kind a push takes.
@@ -3181,7 +3181,7 @@ mod tests {
             Ok(req
                 .resources
                 .into_iter()
-                .map(|(id, _)| (id, answer == PERMIT))
+                .map(|(id, _)| (id, (answer == PERMIT).into()))
                 .collect())
         }
     }

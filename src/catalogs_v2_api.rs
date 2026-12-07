@@ -46,7 +46,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
-use crate::authz::{DecisionProvider, DecisionRequest, ResourceType, SharedDecisionProvider};
+use crate::authz::{
+    Decision, DecisionProvider, DecisionRequest, DenyReason, ResourceType, SharedDecisionProvider,
+    permits,
+};
 use crate::catalog_metadata::{self, CAMPAIGN_FQN_PREFIX, EnvelopeRefusal};
 use crate::catalog_v2::{self, Bundle, BundleError, POINTER_SCHEMA, Passkeys};
 use crate::catalogs_api::{check_payloads, is_json, owner_hidden, owner_subjects};
@@ -477,19 +480,18 @@ async fn put_catalog<S: TagStore>(
             {
                 Ok(verdict) => verdict,
                 Err((_, why)) => {
-                    warn!(%sub, reason = why, "Catalog publish shadow: chain refused");
+                    warn!(%hash, reason = why, "Catalog publish shadow: chain refused");
                     Verdict::Unavailable
                 }
             };
             info!(
-                %sub,
                 %hash,
                 %attribute,
                 local_permits = local.is_ok(),
                 ?verdict,
                 "Catalog publish shadow"
             );
-            log_shadow("catalog", &sub, local.is_ok(), verdict);
+            log_shadow("catalog", local.is_ok(), verdict);
             local.map_err(|(status, why)| reject(status, why.into()))?;
         }
         PublishDecisions::Pdp => {
@@ -1007,17 +1009,27 @@ impl<S: TagStore> V2State<S> {
         self.attributes.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Whether the reader of `headers` may open the catalog `hash`, whose
-    /// envelope is under `attribute`: Permit, or 403 `not entitled to
-    /// catalog`; 502 `decision unavailable` without an answer.
+    /// Whether the reader of `headers` may open `sub`'s catalog `hash`,
+    /// whose envelope is under `attribute`: Permit, or 403 `not entitled to
+    /// catalog` with the platform's reason ([`not_entitled`]); 502
+    /// `decision unavailable` without an answer, or with the reason
+    /// `unavailable`. Both `Cache-Control: no-store`.
     async fn decide_reader(
         &self,
         claims: &crate::auth::VerifiedClaims,
         headers: &HeaderMap,
+        sub: &str,
         hash: &str,
         attribute: &str,
-    ) -> Result<(), ApiError> {
-        let unavailable = || fail(StatusCode::BAD_GATEWAY, "decision unavailable");
+    ) -> Result<(), Box<Response>> {
+        let unavailable = || {
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                fail(StatusCode::BAD_GATEWAY, "decision unavailable"),
+            )
+                .into_response()
+                .into()
+        };
         let Some(provider) = &self.readers.provider else {
             return Err(unavailable());
         };
@@ -1031,7 +1043,7 @@ impl<S: TagStore> V2State<S> {
             now_secs(),
         )
         .await
-        .map_err(|(status, msg)| fail(status, msg))?;
+        .map_err(|(status, msg)| Box::new(fail(status, msg).into_response()))?;
         let req = DecisionRequest {
             chain,
             action: self.readers.action.clone(),
@@ -1039,10 +1051,24 @@ impl<S: TagStore> V2State<S> {
             resources: vec![(hash.to_string(), vec![attribute.to_string()])],
         };
         match provider.decide(req).await {
-            Ok(verdicts) if verdicts.get(hash) == Some(&true) => Ok(()),
-            Ok(_) => {
-                info!(sub = %claims.sub, %hash, %attribute, "Catalog read not entitled");
-                Err(fail(StatusCode::FORBIDDEN, "not entitled to catalog"))
+            Ok(verdicts) => {
+                let decision = verdicts.get(hash).copied().unwrap_or(Decision::DENY);
+                if decision.permit {
+                    info!(%hash, "Catalog read permitted");
+                    return Ok(());
+                }
+                let reason = decision.reason.map(DenyReason::as_str);
+                info!(%hash, %attribute, reason, "Catalog read not entitled");
+                if decision.reason == Some(DenyReason::Unavailable) {
+                    return Err(unavailable());
+                }
+                Err((
+                    StatusCode::FORBIDDEN,
+                    [(header::CACHE_CONTROL, "no-store")],
+                    Json(not_entitled(decision.reason, sub, attribute)),
+                )
+                    .into_response()
+                    .into())
             }
             Err(e) => {
                 warn!(%hash, error = %e, "Catalog read decision failed; failing closed");
@@ -1084,9 +1110,9 @@ impl<S: TagStore> V2State<S> {
             resources: vec![(hash.to_string(), vec![attribute.to_string()])],
         };
         Ok(match provider.decide(req).await {
-            Ok(verdicts) if verdicts.get(hash) == Some(&true) => Verdict::Permit,
+            Ok(verdicts) if permits(&verdicts, hash) => Verdict::Permit,
             Ok(_) => {
-                info!(sub = %claims.sub, %hash, %attribute, "Catalog publish not permitted");
+                info!(%hash, %attribute, "Catalog publish not permitted");
                 Verdict::Deny
             }
             Err(e) => {
@@ -1096,6 +1122,34 @@ impl<S: TagStore> V2State<S> {
         })
     }
 }
+
+/// The 403 body for a catalog read the platform denied: `reason` as it
+/// gave it (none: no `reason`). A `subscription_available` names the
+/// `creator` whose subscription is for sale, only when the envelope is
+/// under that creator's purchase attribute: exactly
+/// `https://arkavo.net/attr/purchase/value/<sub>`, `sub` a bare lowercase
+/// UUID. Otherwise it is `denied`.
+fn not_entitled(reason: Option<DenyReason>, sub: &str, attribute: &str) -> serde_json::Value {
+    let mut body = serde_json::json!({ "error": "not entitled to catalog" });
+    match reason {
+        None => {}
+        Some(DenyReason::SubscriptionAvailable)
+            if crate::catalog_metadata::is_lower_uuid(sub)
+                && attribute.strip_prefix(PURCHASE_VALUE_PREFIX) == Some(sub) =>
+        {
+            body["reason"] = DenyReason::SubscriptionAvailable.as_str().into();
+            body["creator"] = sub.into();
+        }
+        Some(DenyReason::SubscriptionAvailable) => {
+            body["reason"] = DenyReason::Denied.as_str().into();
+        }
+        Some(reason) => body["reason"] = reason.as_str().into(),
+    }
+    body
+}
+
+/// A creator's purchase attribute value, before the creator's UUID.
+const PURCHASE_VALUE_PREFIX: &str = "https://arkavo.net/attr/purchase/value/";
 
 async fn get_pointer<S: TagStore>(
     State(state): State<Arc<V2State<S>>>,
@@ -1127,10 +1181,12 @@ async fn get_pointer<S: TagStore>(
     let Some(attribute) = state.catalog_attribute(&catalog_hash).await? else {
         return Err(not_found());
     };
-    if !is_operator(api, &claims) {
-        state
-            .decide_reader(&claims, &headers, &catalog_hash, &attribute)
-            .await?;
+    if !is_operator(api, &claims)
+        && let Err(refused) = state
+            .decide_reader(&claims, &headers, &sub, &catalog_hash, &attribute)
+            .await
+    {
+        return Ok(*refused);
     }
     Ok((
         [
@@ -1230,19 +1286,26 @@ mod tests {
     }
 
     /// The catalog decision service: Permit (`Some(true)`), Deny
-    /// (`Some(false)`) or down (`None`), recording what it was asked.
+    /// (`Some(false)`, with `reason`) or down (`None`), recording what it
+    /// was asked.
     struct StubDecider {
         answer: Mutex<Option<bool>>,
+        reason: Mutex<Option<DenyReason>>,
         asked: Mutex<Vec<DecisionRequest>>,
     }
 
     impl DecisionProvider for StubDecider {
         async fn decide(&self, req: DecisionRequest) -> anyhow::Result<Decisions> {
             let answer = *self.answer.lock().unwrap();
+            let reason = *self.reason.lock().unwrap();
             let ids: Vec<String> = req.resources.iter().map(|(id, _)| id.clone()).collect();
             self.asked.lock().unwrap().push(req);
+            let decision = |permit: bool| Decision {
+                permit,
+                reason: reason.filter(|_| !permit),
+            };
             match answer {
-                Some(permit) => Ok(ids.into_iter().map(|id| (id, permit)).collect()),
+                Some(permit) => Ok(ids.into_iter().map(|id| (id, decision(permit))).collect()),
                 None => anyhow::bail!("decision service down"),
             }
         }
@@ -1306,6 +1369,7 @@ mod tests {
         });
         let decider = Arc::new(StubDecider {
             answer: Mutex::new(Some(true)),
+            reason: Mutex::new(None),
             asked: Mutex::new(Vec::new()),
         });
         let state = Arc::new(V2State {
@@ -1662,6 +1726,95 @@ mod tests {
         h.store.catalog_indexes.lock().await.clear();
         *h.decider.answer.lock().unwrap() = Some(true);
         assert_eq!(get(&h, SUB).await.status, StatusCode::OK);
+    }
+
+    /// A denied read says why, as the platform did, and is never cached.
+    #[tokio::test]
+    async fn a_denied_read_carries_the_platform_reason() {
+        let h = ingested().await;
+        assert_eq!(publish(&h, 1, &envelope(1)).await.status, StatusCode::OK);
+        *h.decider.answer.lock().unwrap() = Some(false);
+        let no_store = |r: &Reply| {
+            assert_eq!(
+                r.headers.get(header::CACHE_CONTROL).unwrap(),
+                "no-store",
+                "{:?}",
+                r.status
+            )
+        };
+
+        let r = get(&h, SUB).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert_eq!(r.json(), json!({"error": "not entitled to catalog"}));
+        no_store(&r);
+
+        for (reason, sent) in [
+            (DenyReason::PatreonMembership, "patreon_membership"),
+            (DenyReason::Device, "device"),
+            (DenyReason::OwnerOnly, "owner_only"),
+            (DenyReason::Denied, "denied"),
+            // Not under the owner's purchase attribute: no creator to name.
+            (DenyReason::SubscriptionAvailable, "denied"),
+        ] {
+            *h.decider.reason.lock().unwrap() = Some(reason);
+            let r = get(&h, SUB).await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN);
+            assert_eq!(
+                r.json(),
+                json!({"error": "not entitled to catalog", "reason": sent})
+            );
+            no_store(&r);
+        }
+
+        *h.decider.reason.lock().unwrap() = Some(DenyReason::Unavailable);
+        let r = get(&h, SUB).await;
+        assert_eq!(
+            (r.status, r.error().as_str()),
+            (StatusCode::BAD_GATEWAY, "decision unavailable")
+        );
+        assert!(r.json().get("reason").is_none());
+        no_store(&r);
+
+        *h.decider.answer.lock().unwrap() = None;
+        no_store(&get(&h, SUB).await);
+    }
+
+    #[test]
+    fn subscription_available_names_the_creator_of_its_purchase_attribute() {
+        let owner = "550e8400-e29b-41d4-a716-446655440000";
+        let purchase = format!("https://arkavo.net/attr/purchase/value/{owner}");
+        let sale = Some(DenyReason::SubscriptionAvailable);
+        assert_eq!(
+            not_entitled(sale, owner, &purchase),
+            json!({"error": "not entitled to catalog", "reason": "subscription_available", "creator": owner})
+        );
+        let denied = json!({"error": "not entitled to catalog", "reason": "denied"});
+        // Another creator's purchase attribute, a subject that isn't a bare
+        // lowercase UUID, or a longer value: no creator.
+        let other = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
+        assert_eq!(not_entitled(sale, other, &purchase), denied);
+        let prefixed = format!("arkavo:{owner}");
+        assert_eq!(
+            not_entitled(
+                sale,
+                &prefixed,
+                &format!("https://arkavo.net/attr/purchase/value/{prefixed}")
+            ),
+            denied
+        );
+        assert_eq!(not_entitled(sale, owner, &format!("{purchase}x")), denied);
+        assert_eq!(
+            not_entitled(sale, &owner.to_uppercase(), &purchase.to_uppercase()),
+            denied
+        );
+        // Any other attribute names no creator, the creator's own official
+        // value included.
+        let official = format!("https://arkavo.net/attr/official/value/{owner}");
+        assert_eq!(not_entitled(sale, owner, &official), denied);
+        assert_eq!(
+            not_entitled(Some(DenyReason::PatreonMembership), owner, &official),
+            json!({"error": "not entitled to catalog", "reason": "patreon_membership"})
+        );
     }
 
     #[tokio::test]
