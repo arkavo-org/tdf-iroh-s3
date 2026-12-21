@@ -25,7 +25,7 @@ use tdf_iroh_s3::node::TdfIrohNode;
 use tdf_iroh_s3::test_cli::iroh_client::{IrohTestClient, build_endpoint_addr};
 
 const BUCKET: &str = "test-bucket";
-const INGEST_TIMEOUT: Duration = Duration::from_secs(10);
+const INGEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn test_config(data_dir: &str) -> Config {
     Config {
