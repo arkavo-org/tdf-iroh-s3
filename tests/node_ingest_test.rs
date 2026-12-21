@@ -1174,8 +1174,11 @@ async fn test_a_stalled_re_push_of_a_whole_blob_validates_it() {
         store.shutdown().await.unwrap();
         hash
     };
+    // Hash the blob before the node starts: the collector deletes the node's
+    // copy on its first run unless the push is tracked by then.
+    let pusher = IrohTestClient::new().await.unwrap();
+    assert_eq!(pusher.add_bytes(&tdf).await.unwrap(), hash);
     let (s3, endpoint_url) = FakeS3::start().await;
-    // The collector's first run comes after the push is tracked.
     let (node, s3, data_dir) = spawn_node_on(data_dir, s3, endpoint_url, None, |c| {
         c.iroh.push_stall_secs = 2;
         c.iroh.gc_interval_secs = 5;
@@ -1183,12 +1186,10 @@ async fn test_a_stalled_re_push_of_a_whole_blob_validates_it() {
     .await;
     let node_addr = dial_addr(&node);
 
-    let pusher = IrohTestClient::new().await.unwrap();
-    let (pushed, stalled) = pusher
-        .push_to_node_stalled(node_addr.clone(), &tdf, Duration::from_millis(150))
+    let stalled = pusher
+        .push_added_stalled(node_addr.clone(), hash, Duration::from_millis(150))
         .await
         .unwrap();
-    assert_eq!(pushed, hash);
     assert!(
         s3.wait_for_put(&blob_key(hash)).await,
         "validated and uploaded"
