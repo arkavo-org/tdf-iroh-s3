@@ -304,7 +304,7 @@ cargo test
 cargo audit            # ignores, each with its reason, are in .cargo/audit.toml
 ```
 
-The minimum supported Rust version is 1.91.1 (`rust-version` in `Cargo.toml`).
+The minimum supported Rust version is 1.100 (`rust-version` in `Cargo.toml`).
 
 The test CLI drives a running node:
 
