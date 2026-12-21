@@ -32,9 +32,4 @@ ignore = [
     # verifies ES256 signatures (public inputs); signing keys appear only in
     # tests and examples. Lifted by p256 0.14.
     "RUSTSEC-2026-0387",
-    # url 2.5.8: stack overflow in Url::origin() on nested `blob:` URLs.
-    # The node never calls Url::origin() and only accepts https/http URLs
-    # (`src/authz.rs` compares scheme/host/port directly). Fixed in url 2.5.9,
-    # which requires a Rust version newer than this crate's MSRV (1.91).
-    "RUSTSEC-2026-0592",
 ]
