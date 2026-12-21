@@ -101,4 +101,4 @@ Packer AMI build (`packer/ami.pkr.hcl`) for Amazon Linux 2023 arm64; it pulls th
 
 ## Rust Toolchain
 
-Pinned to `stable` via `rust-toolchain.toml`. Minimum supported version: 1.91 (edition 2024).
+Pinned to `stable` via `rust-toolchain.toml`. Minimum supported version: 1.91.1 (edition 2024).
