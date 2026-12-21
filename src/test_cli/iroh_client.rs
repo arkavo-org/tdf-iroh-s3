@@ -231,6 +231,18 @@ impl IrohTestClient {
         run_for: std::time::Duration,
     ) -> Result<(Hash, StalledPush)> {
         let hash = self.add_bytes(data).await?;
+        let stalled = self.push_added_stalled(addr, hash, run_for).await?;
+        Ok((hash, stalled))
+    }
+
+    /// [`push_to_node_stalled`](Self::push_to_node_stalled) for a blob already
+    /// added with [`add_bytes`](Self::add_bytes), so hashing it takes no time here.
+    pub async fn push_added_stalled(
+        &self,
+        addr: impl Into<EndpointAddr>,
+        hash: Hash,
+        run_for: std::time::Duration,
+    ) -> Result<StalledPush> {
         let conn = self
             .endpoint
             .connect(addr, iroh_blobs::ALPN)
@@ -244,13 +256,10 @@ impl IrohTestClient {
             })
         };
         let _ = tokio::time::timeout(run_for, &mut push).await;
-        Ok((
-            hash,
-            StalledPush {
-                _push: push,
-                _conn: conn,
-            },
-        ))
+        Ok(StalledPush {
+            _push: push,
+            _conn: conn,
+        })
     }
 
     /// Fetch a blob from a remote node by hash. A blob already complete in
