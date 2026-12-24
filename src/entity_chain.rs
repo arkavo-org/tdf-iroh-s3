@@ -3,7 +3,9 @@
 //! observes. Shared by `GET /v2/catalogs/{sub}` and the publishing
 //! decision.
 //!
-//! - Person: claims from a CWT this node verified.
+//! - Person: the bearer, a CWT this node verified. Only its issuer is pinned,
+//!   so a DeviceCheck CWT passes here as a bearer; over `opentdf-v2` the
+//!   platform then denies it, since it isn't a person's token.
 //! - Devices: zero or more repeated `X-Entity-Token: <DeviceCheck CWT>`
 //!   headers (`get_all`, not comma-separated). Each must verify with
 //!   `aud=arkavo:devicecheck` and bind to the person via `subject_id_bind`
