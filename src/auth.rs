@@ -791,6 +791,31 @@ pub(crate) mod test_support {
         mint_map(key, kid, entries)
     }
 
+    /// As [`mint_with_aud`], for the platform too: an array `aud`, as a
+    /// session token's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mint_with_auds(
+        key: &SigningKey,
+        kid: &[u8],
+        iss: &str,
+        sub: &str,
+        auds: &[&str],
+        iat: i64,
+        exp: i64,
+        extras: &[(&str, Value)],
+    ) -> String {
+        let mut entries = standard_claims(iss, sub, "", iat, exp, &[0u8; 16]);
+        for (label, value) in &mut entries {
+            if *label == Value::Integer(3.into()) {
+                *value = Value::Array(auds.iter().map(|a| Value::Text((*a).into())).collect());
+            }
+        }
+        for (k, v) in extras {
+            entries.push((Value::Text((*k).into()), v.clone()));
+        }
+        mint_map(key, kid, entries)
+    }
+
     /// DeviceCheck assertion CWT: `aud=arkavo:devicecheck` and `cnf.kid`.
     pub fn mint_devicecheck(
         key: &SigningKey,

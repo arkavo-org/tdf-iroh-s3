@@ -250,9 +250,9 @@ pub fn router<S: TagStore>(state: Arc<ApiState<S>>) -> Router {
 /// The token on routes that resolve a subject to its catalog
 /// (tdf-iroh-s3#39), run before anything else, so a caller without a token
 /// learns nothing about which subjects have a catalog: 401 `token required`
-/// without one. Any Arkavo CWT the node verifies counts (issuer pin, no
-/// audience pin), service CWTs included; what the reader may open is then
-/// the catalog decision's.
+/// without one. Only the issuer is pinned here, since an operator's service
+/// CWT names its own client; the caller checks any other token's audience.
+/// What the reader may open is then the catalog decision's.
 pub async fn authorize_catalog_reader(
     verifier: &CwtVerifier,
     headers: &HeaderMap,
