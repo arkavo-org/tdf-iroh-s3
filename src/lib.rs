@@ -9,6 +9,7 @@ pub mod config;
 pub mod creator_catalog;
 pub mod deletion;
 pub mod entity_chain;
+pub mod identity_key;
 pub mod ingest;
 pub mod moderation;
 pub mod node;

@@ -54,7 +54,8 @@ const MAX_CREDENTIAL_ID_BYTES: usize = 1023;
 const MAX_AUTHENTICATOR_DATA_BYTES: usize = 4096;
 const MAX_CLIENT_DATA_BYTES: usize = 4096;
 const MAX_SIGNATURE_BYTES: usize = 80;
-const MAX_ATTESTATION_BYTES: usize = 4096;
+/// An ML-DSA-87 attestation is about 5 KB; identity guarantees 8,192 at most.
+const MAX_ATTESTATION_BYTES: usize = 16384;
 
 /// WebAuthn authenticator data flags (WebAuthn L2 §6.1).
 const FLAG_UP: u8 = 0x01;
@@ -306,7 +307,7 @@ pub async fn verify_credential(
     verifier.verify_sign1(&sign1).await.map_err(|e| match e {
         AuthError::KeySet(why) => BundleError::KeySet(why),
         AuthError::UnknownKid => invalid("credential signed by an unknown key"),
-        AuthError::Algorithm => invalid("credential must be ES256"),
+        AuthError::Algorithm => invalid("credential alg is not its key's"),
         _ => invalid("credential signature does not verify"),
     })?;
     let payload = sign1
@@ -716,6 +717,26 @@ mod tests {
         assert_eq!(tagged[0], 0xD2);
         b.credential = URL_SAFE_NO_PAD.encode(&tagged[1..]);
         verify(&b).await.unwrap();
+    }
+
+    /// An attestation signed with the IdP's ML-DSA-87 key, which outgrows the
+    /// 4 KiB an ES256 one was held to.
+    #[tokio::test]
+    async fn an_ml_dsa_87_attestation_verifies() {
+        use crate::identity_key::test_support::{PQ_KID, ml_dsa_keypair, resign};
+        let mut b = bundle("u1", 1, DOC, None);
+        let bytes = URL_SAFE_NO_PAD.decode(&b.credential).unwrap();
+        let signed = resign(coset::CoseSign1::from_tagged_slice(&bytes).unwrap());
+        let bytes = signed.to_tagged_vec().unwrap();
+        assert!(bytes.len() > 4096 && bytes.len() < MAX_ATTESTATION_BYTES);
+        b.credential = URL_SAFE_NO_PAD.encode(bytes);
+
+        let idp = CwtVerifier::with_static_keys(vec![(PQ_KID.to_vec(), ml_dsa_keypair().1)]);
+        verify_bundle(&b, "u1", &idp, &passkeys(), NOW)
+            .await
+            .unwrap();
+        // The ES256 key set does not know that key.
+        assert!(verify(&b).await.is_err());
     }
 
     #[tokio::test]
