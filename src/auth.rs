@@ -1,23 +1,25 @@
 //! CWT (RFC 8392) bearer-token verification against identity.arkavo.net.
 //!
 //! Tag writes on the HTTP API are authenticated with Arkavo-issued CWTs:
-//! CBOR tag #6.61 wrapping a COSE_Sign1 (ES256), transported as unpadded
+//! CBOR tag #6.61 wrapping a COSE_Sign1 (ES256 or ML-DSA-87), transported as unpadded
 //! base64url. Verification keys are fetched from the IdP's
 //! `/.well-known/cose-keys` endpoint (a CBOR array of COSE_Keys, the same
 //! key set advertised via `arkavo_cose_keys_uri` in the OIDC discovery
-//! document) and cached; an unknown `kid` triggers one rate-limited
-//! refetch in case the IdP rotated keys.
+//! document) and cached for five minutes, so a key the IdP stops listing stops
+//! verifying; an unknown `kid` triggers one rate-limited refetch in case the
+//! IdP rotated keys.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ciborium::value::Value;
 use coset::{AsCborValue, CborSerializable};
-use p256::ecdsa::signature::Verifier;
-use p256::ecdsa::{Signature, VerifyingKey};
+use p256::ecdsa::VerifyingKey;
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
+
+use crate::identity_key::IdentityKey;
 
 /// CBOR encoding of tag #6.61 (CWT, RFC 8392 §6).
 const CWT_TAG_PREFIX: [u8; 2] = [0xD8, 0x3D];
@@ -40,6 +42,13 @@ pub fn subject_id_bind(s: &str) -> &str {
 /// tokens cannot turn this node into an IdP load generator.
 const KEY_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
+/// A key set older than this is fetched again before use, so a key the IdP
+/// stopped listing stops verifying without a restart.
+const KEY_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// After a failed fetch, further ones fail fast for this long.
+const FAILED_FETCH_COOLDOWN: Duration = Duration::from_secs(1);
+
 /// Hard bound on the IdP key-set fetch — a hung IdP must not wedge
 /// token verification.
 const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -48,7 +57,7 @@ const KEY_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub enum AuthError {
     #[error("malformed token")]
     Malformed,
-    #[error("unsupported algorithm (ES256 required)")]
+    #[error("unsupported algorithm")]
     Algorithm,
     #[error("unknown key id")]
     UnknownKid,
@@ -147,8 +156,10 @@ pub struct VerifiedClaims {
 }
 
 struct KeyCache {
-    keys: HashMap<Vec<u8>, VerifyingKey>,
+    keys: HashMap<Vec<u8>, IdentityKey>,
     last_fetch: Option<Instant>,
+    /// When the last fetch failed; cleared by a successful one.
+    last_failed: Option<Instant>,
 }
 
 pub struct CwtVerifier {
@@ -156,6 +167,9 @@ pub struct CwtVerifier {
     expected_iss: Option<String>,
     http: reqwest::Client,
     cache: RwLock<KeyCache>,
+    max_age: Duration,
+    /// One fetch at a time. The key set stays readable meanwhile.
+    fetch_lock: tokio::sync::Mutex<()>,
 }
 
 fn bounded_http_client() -> reqwest::Client {
@@ -177,21 +191,27 @@ impl CwtVerifier {
             cache: RwLock::new(KeyCache {
                 keys: HashMap::new(),
                 last_fetch: None,
+                last_failed: None,
             }),
+            max_age: KEY_MAX_AGE,
+            fetch_lock: tokio::sync::Mutex::new(()),
         }
     }
 
     /// Verifier with a fixed key set and no network fetching (tests, or
     /// air-gapped deployments with pinned keys).
-    pub fn with_static_keys(keys: Vec<(Vec<u8>, VerifyingKey)>) -> Self {
+    pub fn with_static_keys<K: Into<IdentityKey>>(keys: Vec<(Vec<u8>, K)>) -> Self {
         Self {
             cose_keys_url: None,
             expected_iss: None,
             http: bounded_http_client(),
             cache: RwLock::new(KeyCache {
-                keys: keys.into_iter().collect(),
+                keys: keys.into_iter().map(|(kid, k)| (kid, k.into())).collect(),
                 last_fetch: None,
+                last_failed: None,
             }),
+            max_age: KEY_MAX_AGE,
+            fetch_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -295,15 +315,11 @@ impl CwtVerifier {
         self.expected_iss.as_deref()
     }
 
-    /// Verify a COSE_Sign1 against the key set: ES256, no critical
-    /// headers, a known `kid` (refetching the set once for an unknown one),
-    /// a valid signature over an empty external AAD. Says nothing about the
+    /// Verify a COSE_Sign1 against the key set: no critical headers, a
+    /// known `kid` (refetching the set once for an unknown one), that key's
+    /// algorithm, a valid signature over an empty external AAD. Says nothing about the
     /// payload; callers parse and check it themselves.
     pub async fn verify_sign1(&self, sign1: &coset::CoseSign1) -> Result<(), AuthError> {
-        match sign1.protected.header.alg {
-            Some(coset::Algorithm::Assigned(coset::iana::Algorithm::ES256)) => {}
-            _ => return Err(AuthError::Algorithm),
-        }
         // RFC 9052 3.1: reject a message marking any header critical; this
         // verifier processes none.
         if !sign1.protected.header.crit.is_empty() {
@@ -314,47 +330,86 @@ impl CwtVerifier {
             return Err(AuthError::UnknownKid);
         }
 
-        let key = match self.lookup(&kid).await {
-            Some(k) => k,
-            None => {
-                // Unknown kid — the IdP may have rotated keys.
-                self.refresh_keys().await?;
-                self.lookup(&kid).await.ok_or(AuthError::UnknownKid)?
-            }
-        };
-
-        sign1
-            .verify_signature(b"", |sig, data| {
-                let sig = Signature::from_slice(sig).map_err(|_| ())?;
-                key.verify(data, &sig).map_err(|_| ())
-            })
-            .map_err(|_| AuthError::Signature)
+        self.resolve(&kid).await?.verify_sign1(sign1)
     }
 
-    async fn lookup(&self, kid: &[u8]) -> Option<VerifyingKey> {
-        self.cache.read().await.keys.get(kid).copied()
+    async fn resolve(&self, kid: &[u8]) -> Result<IdentityKey, AuthError> {
+        if let Some(key) = self.fresh_lookup(kid).await {
+            return Ok(key);
+        }
+        // An unknown kid (the IdP may have rotated keys) or a set past its age.
+        self.refresh_keys().await?;
+        self.cache
+            .read()
+            .await
+            .keys
+            .get(kid)
+            .cloned()
+            .ok_or(AuthError::UnknownKid)
+    }
+
+    /// The key, while the set it came from is young enough. A static set
+    /// never ages.
+    async fn fresh_lookup(&self, kid: &[u8]) -> Option<IdentityKey> {
+        let cache = self.cache.read().await;
+        let fresh = self.cose_keys_url.is_none()
+            || cache.last_fetch.is_some_and(|t| t.elapsed() < self.max_age);
+        fresh.then(|| cache.keys.get(kid).cloned()).flatten()
+    }
+
+    /// `Some` when no fetch is due: the set is recent enough, or the last
+    /// fetch failed a moment ago.
+    async fn refresh_not_due(&self) -> Option<Result<(), AuthError>> {
+        let cache = self.cache.read().await;
+        let throttle = KEY_REFRESH_MIN_INTERVAL.min(self.max_age);
+        if cache.last_fetch.is_some_and(|t| t.elapsed() < throttle) {
+            return Some(Ok(()));
+        }
+        cache
+            .last_failed
+            .is_some_and(|t| t.elapsed() < FAILED_FETCH_COOLDOWN)
+            .then(|| Err(AuthError::KeySet("the last fetch failed".into())))
     }
 
     async fn refresh_keys(&self) -> Result<(), AuthError> {
         let Some(url) = &self.cose_keys_url else {
-            // Static key set — nothing to refresh.
+            // Static key set: nothing to refresh.
             return Ok(());
         };
-
-        // Claim the refresh slot under the write lock, but do NOT hold the
-        // lock across the network fetch — concurrent verifications must keep
-        // reading the current key set, and a slow/hung IdP must not wedge
-        // the whole API. The rate-limit stamp doubles as the stampede guard.
-        {
-            let mut cache = self.cache.write().await;
-            if let Some(last) = cache.last_fetch
-                && last.elapsed() < KEY_REFRESH_MIN_INTERVAL
-            {
-                return Ok(());
-            }
-            cache.last_fetch = Some(Instant::now());
+        if let Some(answer) = self.refresh_not_due().await {
+            return answer;
         }
+        // The fetch runs without the cache lock, so verifications with known
+        // keys go on. Whoever waited here may find it done.
+        let _guard = self.fetch_lock.lock().await;
+        if let Some(answer) = self.refresh_not_due().await {
+            return answer;
+        }
+        let fetched = self.fetch(url).await;
+        let mut cache = self.cache.write().await;
+        match fetched {
+            Ok(keys) => {
+                let names: Vec<String> = keys
+                    .iter()
+                    .map(|(kid, k)| {
+                        let short = hex::encode(&kid[..kid.len().min(8)]);
+                        format!("{} kid {short}", k.alg_name())
+                    })
+                    .collect();
+                info!(keys = %names.join(", "), "Refreshed COSE key set from IdP");
+                cache.keys = keys.into_iter().collect();
+                cache.last_fetch = Some(Instant::now());
+                cache.last_failed = None;
+                Ok(())
+            }
+            Err(e) => {
+                cache.last_failed = Some(Instant::now());
+                Err(e)
+            }
+        }
+    }
 
+    async fn fetch(&self, url: &str) -> Result<Vec<(Vec<u8>, IdentityKey)>, AuthError> {
         let resp = self
             .http
             .get(url)
@@ -371,17 +426,13 @@ impl CwtVerifier {
             .bytes()
             .await
             .map_err(|e| AuthError::KeySet(format!("read body: {e}")))?;
-
-        let keys = parse_cose_key_set(&body)
-            .map_err(|e| AuthError::KeySet(format!("parse key set: {e}")))?;
-        info!(count = keys.len(), "Refreshed COSE key set from IdP");
-        self.cache.write().await.keys = keys.into_iter().collect();
-        Ok(())
+        parse_cose_key_set(&body).map_err(|e| AuthError::KeySet(format!("parse key set: {e}")))
     }
 }
 
-/// Parse a CBOR COSE_Key Set (array of COSE_Keys) into kid → P-256 key.
-fn parse_cose_key_set(bytes: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, VerifyingKey)>> {
+/// Parse a CBOR COSE_Key Set (array of COSE_Keys) into kid → key.
+/// Entries this node can't use are skipped, so the IdP may publish others.
+fn parse_cose_key_set(bytes: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, IdentityKey)>> {
     let value: Value = ciborium::de::from_reader(bytes)?;
     let Value::Array(entries) = value else {
         anyhow::bail!("key set is not a CBOR array");
@@ -396,14 +447,14 @@ fn parse_cose_key_set(bytes: &[u8]) -> anyhow::Result<Vec<(Vec<u8>, VerifyingKey
                 continue;
             }
         };
-        match p256_from_cose_key(&key) {
+        match IdentityKey::from_cose_key(&key) {
             Ok(vk) if !key.key_id.is_empty() => out.push((key.key_id.clone(), vk)),
             Ok(_) => warn!("Skipping COSE key without kid"),
-            Err(e) => warn!("Skipping non-P-256 COSE key: {e}"),
+            Err(e) => warn!("Skipping unusable COSE key: {e}"),
         }
     }
     if out.is_empty() {
-        anyhow::bail!("no usable P-256 keys in key set");
+        anyhow::bail!("no usable keys in key set");
     }
     Ok(out)
 }
@@ -702,7 +753,7 @@ pub(crate) mod test_support {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use coset::{CoseSign1Builder, HeaderBuilder, iana};
-    use p256::ecdsa::{SigningKey, signature::Signer};
+    use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 
     pub fn mint(key: &SigningKey, kid: &[u8], iss: &str, sub: &str, iat: i64, exp: i64) -> String {
         mint_with_extras(key, kid, iss, sub, iat, exp, &[])
@@ -1130,7 +1181,7 @@ mod tests {
         let keys = parse_cose_key_set(&bytes).unwrap();
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].0, b"kid-1".to_vec());
-        assert_eq!(keys[0].1, vk);
+        assert_eq!(keys[0].1, vk.into());
     }
 
     #[test]
@@ -1437,7 +1488,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_critical_headers() {
         use coset::{CoseSign1Builder, HeaderBuilder, iana};
-        use p256::ecdsa::signature::Signer;
+        use p256::ecdsa::{Signature, signature::Signer};
         let (sk, vk) = keypair();
         let mut payload = Vec::new();
         ciborium::ser::into_writer(&Value::Map(base("u1", b"c")), &mut payload).unwrap();
@@ -1462,5 +1513,87 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AuthError::Malformed));
+    }
+
+    /// A CWT signed with the IdP's ML-DSA-87 key verifies; the key, not the
+    /// token, decides the algorithm.
+    #[tokio::test]
+    async fn ml_dsa_87_tokens_verify() {
+        use crate::identity_key::test_support::{PQ_KID, ml_dsa_keypair, resign};
+        let (sk, vk) = keypair();
+        let es = mint(&sk, b"kid-1", "i", "s", NOW, NOW + 3600);
+        let bytes = URL_SAFE_NO_PAD.decode(&es).unwrap();
+        let sign1 = resign(coset::CoseSign1::from_slice(&bytes[2..]).unwrap());
+        let mut out = CWT_TAG_PREFIX.to_vec();
+        out.extend(sign1.to_vec().unwrap());
+        let token = URL_SAFE_NO_PAD.encode(out);
+
+        // The run-up set: both keys, both tokens.
+        let both = CwtVerifier::with_static_keys(vec![
+            (b"kid-1".to_vec(), vk.into()),
+            (PQ_KID.to_vec(), ml_dsa_keypair().1),
+        ]);
+        assert_eq!(both.verify(&token, NOW).await.unwrap().sub, "s");
+        assert_eq!(both.verify(&es, NOW).await.unwrap().sub, "s");
+        // The same kid naming an ES256 key.
+        let err = verifier(PQ_KID, vk).verify(&token, NOW).await.unwrap_err();
+        assert!(matches!(err, AuthError::Algorithm));
+    }
+
+    /// A key the IdP stops listing stops verifying once the set ages out, with
+    /// no unknown `kid` needed; a failed fetch then refuses, and recovers.
+    #[tokio::test]
+    async fn a_key_dropped_from_the_set_stops_verifying() {
+        use crate::identity_key::test_support::{PQ_KID, ml_dsa_cose_key};
+        use axum::http::StatusCode;
+        use std::sync::{Arc, Mutex};
+
+        let encode = |keys: Vec<coset::CoseKey>| {
+            let set = keys
+                .into_iter()
+                .map(|k| k.to_cbor_value().unwrap())
+                .collect();
+            let mut bytes = Vec::new();
+            ciborium::ser::into_writer(&Value::Array(set), &mut bytes).unwrap();
+            bytes
+        };
+        let (sk, vk) = keypair();
+        let point = vk.to_encoded_point(false);
+        let es = coset::CoseKeyBuilder::new_ec2_pub_key(
+            coset::iana::EllipticCurve::P_256,
+            point.x().unwrap().to_vec(),
+            point.y().unwrap().to_vec(),
+        )
+        .key_id(b"kid-1".to_vec())
+        .build();
+        let served = Arc::new(Mutex::new((
+            StatusCode::OK,
+            encode(vec![es, ml_dsa_cose_key()]),
+        )));
+        let answer = served.clone();
+        let app = axum::Router::new().route(
+            "/keys",
+            axum::routing::get(move || async move { answer.lock().unwrap().clone() }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/keys", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let mut v = CwtVerifier::new(url, None);
+        v.max_age = Duration::from_millis(200);
+        let token = mint(&sk, b"kid-1", "i", "s", NOW, NOW + 3600);
+        v.verify(&token, NOW).await.unwrap();
+        assert!(v.resolve(PQ_KID).await.is_ok());
+
+        served.lock().unwrap().0 = StatusCode::BAD_GATEWAY;
+        tokio::time::sleep(v.max_age * 2).await;
+        let err = v.verify(&token, NOW).await.unwrap_err();
+        assert!(matches!(err, AuthError::KeySet(_)));
+
+        *served.lock().unwrap() = (StatusCode::OK, encode(vec![ml_dsa_cose_key()]));
+        tokio::time::sleep(FAILED_FETCH_COOLDOWN + Duration::from_millis(100)).await;
+        let err = v.verify(&token, NOW).await.unwrap_err();
+        assert!(matches!(err, AuthError::UnknownKid));
+        assert!(v.resolve(PQ_KID).await.is_ok());
     }
 }

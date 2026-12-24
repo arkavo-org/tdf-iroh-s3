@@ -115,7 +115,7 @@ The signature binds the index to the pointer, and so to the envelope's hash, but
 
 ## HTTP routes
 
-TLS terminates in front of the node. A request's headers, the `Authorization` CWT and every `X-Entity-Token` together, may be up to 64 KiB over HTTP/2; larger ones are refused before the node reads them. Every error body is `{"error":"<message>"}`, with two exceptions: the two owner refusals of `PUT /v2/catalogs/{sub}` add `contentIDs` (see [`PUT /v2/catalogs/{sub}`](#put-v2catalogssub-publish)), and on an ungated node `POST /publish/sessions` answers 404 with an empty body (see [Publishing a recording](#publishing-a-recording-creator)).
+TLS terminates in front of the node. A request's headers, the `Authorization` CWT and every `X-Entity-Token` together, may be up to 128 KiB over HTTP/2; larger ones are refused before the node reads them. Every error body is `{"error":"<message>"}`, with two exceptions: the two owner refusals of `PUT /v2/catalogs/{sub}` add `contentIDs` (see [`PUT /v2/catalogs/{sub}`](#put-v2catalogssub-publish)), and on an ungated node `POST /publish/sessions` answers 404 with an empty body (see [Publishing a recording](#publishing-a-recording-creator)).
 
 ### `GET /catalog-documents/{hash}`: read a catalog
 
@@ -335,7 +335,7 @@ Exactly these keys. `assertion` is the WebAuthn assertion as the platform return
 The node checks this on publish and readers check it on read. The rules are the same:
 
 1. **The attestation** is a COSE_Sign1, tagged 18 or untagged:
-   - signed ES256 by a `kid` in `https://identity.arkavo.net/.well-known/cose-keys`;
+   - signed ES256 or ML-DSA-87, as its key says, by a `kid` in `https://identity.arkavo.net/.well-known/cose-keys`;
    - protected header content type (label 3) `application/arkavo-passkey-credential+cbor`;
    - its payload is a CBOR map with exactly the text keys `typ` (`arkavo-passkey-credential`), `iss` (`https://identity.arkavo.net`), `sub`, `credentialId` (byte string), `publicKey` (COSE_Key: EC2, P-256), `rpId` (`identity.arkavo.net`) and `iat` (at most 60 s in the future);
    - `sub` equals the pointer's `owner`, and `credentialId` equals the assertion's.
