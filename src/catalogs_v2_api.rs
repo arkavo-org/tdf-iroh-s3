@@ -1253,6 +1253,8 @@ mod tests {
     use crate::catalog_v2::test_support as v2;
     use crate::creator_catalog::test_support::{PAYLOAD_SIZE, entry};
     use crate::deletion::{Transition, TransitionBase, transition_name};
+    use crate::identity_key::IdentityKey;
+    use crate::identity_key::test_support::{PQ_KID, ml_dsa_keypair, resign};
     use crate::moderation::{DEFAULT_PUBLISH_ENTITLEMENT, Moderation, PublishPolicy};
     use crate::tags_api::TagPublishing;
     use crate::tags_api::test_support::MemStore;
@@ -1360,8 +1362,12 @@ mod tests {
         let api = Arc::new(ApiState {
             store: Arc::clone(&store),
             verifier: Arc::new(CwtVerifier::with_static_keys(vec![
-                (b"kid-1".to_vec(), token_vk),
-                (v2::IDP_KID.to_vec(), *v2::idp_key().verifying_key()),
+                (b"kid-1".to_vec(), token_vk.into()),
+                (
+                    v2::IDP_KID.to_vec(),
+                    IdentityKey::from(*v2::idp_key().verifying_key()),
+                ),
+                (PQ_KID.to_vec(), ml_dsa_keypair().1),
             ])),
             publishing: gated.then(|| TagPublishing {
                 policy: Arc::new(PublishPolicy {
@@ -1679,6 +1685,36 @@ mod tests {
         assert!(h.decider.asked.lock().unwrap().is_empty());
         let session = token_for(SUB, &["arkavo", PLATFORM], &[]);
         assert_eq!(get_as(&h, SUB, Some(&session)).await.status, StatusCode::OK);
+    }
+
+    /// A publish and a read as they are once the IdP signs with ML-DSA-87:
+    /// the token and the bundle's attestation both under that key.
+    #[tokio::test]
+    async fn a_catalog_signed_in_with_ml_dsa_87_publishes_and_reads() {
+        use coset::{CborSerializable, CoseSign1, TaggedCborSerializable};
+        let pq_token = |sub: &str| {
+            let cwt = URL_SAFE_NO_PAD.decode(token(sub)).unwrap();
+            let (tag, sign1) = cwt.split_at(2);
+            let sign1 = resign(CoseSign1::from_slice(sign1).unwrap());
+            URL_SAFE_NO_PAD.encode([tag, &sign1.to_vec().unwrap()].concat())
+        };
+        let h = ingested().await;
+        let document = envelope(1);
+        let mut bundle = signed(1, &document, &index());
+        let attestation = URL_SAFE_NO_PAD.decode(&bundle.credential).unwrap();
+        let attestation = resign(CoseSign1::from_tagged_slice(&attestation).unwrap())
+            .to_tagged_vec()
+            .unwrap();
+        // More than the 4 KiB an ES256 attestation was held to.
+        assert!(attestation.len() > 4096);
+        bundle.credential = URL_SAFE_NO_PAD.encode(attestation);
+
+        let r = put(&h, SUB, &pq_token(SUB), body(&document, &bundle)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+        let r = get_as(&h, SUB, Some(&pq_token(READER))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+        // The client gets the bundle back to verify for itself.
+        assert_eq!(r.json(), serde_json::to_value(&bundle).unwrap());
     }
 
     #[tokio::test]
