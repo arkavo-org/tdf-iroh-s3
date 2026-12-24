@@ -176,6 +176,12 @@ pub struct AuthzConfig {
     /// `entity_mode` must be `claims`).
     #[serde(default = "default_authz_protocol")]
     pub protocol: String,
+    /// Required in the `aud` of a token that reads a catalog
+    /// (`GET /v2/catalogs/{sub}`), as the platform requires of the token
+    /// itself. Empty disables the check. An operator's service CWT names its
+    /// own client instead.
+    #[serde(default = "default_reader_audience")]
+    pub reader_audience: String,
 }
 
 impl Default for AuthzConfig {
@@ -191,12 +197,17 @@ impl Default for AuthzConfig {
             environment_region: String::new(),
             entity_mode: String::new(),
             protocol: default_authz_protocol(),
+            reader_audience: default_reader_audience(),
         }
     }
 }
 
 fn default_authz_action() -> String {
     "read".to_string()
+}
+
+fn default_reader_audience() -> String {
+    "https://platform.arkavo.net".to_string()
 }
 
 fn default_authz_protocol() -> String {

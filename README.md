@@ -161,6 +161,9 @@ client_id = "catalog-node"
 # long-lived credential never sits in the config file. (No shell-style
 # ${VAR} expansion happens inside this file.)
 # client_secret = "..."
+# reader_audience must be in the aud of a token that reads a catalog
+# (default shown; "" disables the check).
+reader_audience = "https://platform.arkavo.net"
 # environment_region is asserted by this node as an environment NPE in the
 # decision entity chain; clients can never supply environment claims.
 environment_region = "us-east-1"

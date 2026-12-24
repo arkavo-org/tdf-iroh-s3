@@ -206,6 +206,9 @@ pub struct Readers {
     pub action: String,
     /// Environment claims this node asserts, appended to the chain.
     pub environment: Option<serde_json::Value>,
+    /// Required in the reader's token's `aud`, unless it is an operator's.
+    /// `None` disables the check.
+    pub audience: Option<String>,
 }
 
 /// Who decides whether a publisher may publish a catalog under its
@@ -1160,6 +1163,14 @@ async fn get_pointer<S: TagStore>(
     let claims = authorize_catalog_reader(&api.verifier, &headers)
         .await
         .map_err(|(status, msg)| fail(status, msg))?;
+    let operator = is_operator(api, &claims);
+    if !operator
+        && let Some(audience) = &state.readers.audience
+        && !claims.aud.contains(audience)
+    {
+        warn!("Catalog read refused: the token's audience isn't the platform");
+        return Err(fail(StatusCode::UNAUTHORIZED, "invalid token"));
+    }
     if !valid_identifier(&sub, MAX_OWNER_BYTES) {
         return Err(fail(StatusCode::BAD_REQUEST, "invalid subject"));
     }
@@ -1181,7 +1192,7 @@ async fn get_pointer<S: TagStore>(
     let Some(attribute) = state.catalog_attribute(&catalog_hash).await? else {
         return Err(not_found());
     };
-    if !is_operator(api, &claims)
+    if !operator
         && let Err(refused) = state
             .decide_reader(&claims, &headers, &sub, &catalog_hash, &attribute)
             .await
@@ -1233,7 +1244,7 @@ pub fn state<S: TagStore>(
 mod tests {
     use super::*;
     use crate::auth::CwtVerifier;
-    use crate::auth::test_support::{keypair, mint_with_aud};
+    use crate::auth::test_support::{keypair, mint_with_auds};
     use crate::authz::Decisions;
     use crate::catalog_metadata::CATALOG_MIME_TYPE;
     use crate::catalog_metadata::test_support::{
@@ -1242,6 +1253,8 @@ mod tests {
     use crate::catalog_v2::test_support as v2;
     use crate::creator_catalog::test_support::{PAYLOAD_SIZE, entry};
     use crate::deletion::{Transition, TransitionBase, transition_name};
+    use crate::identity_key::IdentityKey;
+    use crate::identity_key::test_support::{PQ_KID, ml_dsa_keypair, resign};
     use crate::moderation::{DEFAULT_PUBLISH_ENTITLEMENT, Moderation, PublishPolicy};
     use crate::tags_api::TagPublishing;
     use crate::tags_api::test_support::MemStore;
@@ -1253,6 +1266,7 @@ mod tests {
     use std::sync::atomic::Ordering;
     use tower::ServiceExt;
 
+    const PLATFORM: &str = "https://platform.arkavo.net";
     const SUB: &str = "5c1f0e7a-2b8d-4c0f-9a51-3f2b6d8e4a10";
     const READER: &str = "0b5e7c1d-8a2f-4c3e-9d10-7f6a5b4c3d2e";
 
@@ -1348,8 +1362,12 @@ mod tests {
         let api = Arc::new(ApiState {
             store: Arc::clone(&store),
             verifier: Arc::new(CwtVerifier::with_static_keys(vec![
-                (b"kid-1".to_vec(), token_vk),
-                (v2::IDP_KID.to_vec(), *v2::idp_key().verifying_key()),
+                (b"kid-1".to_vec(), token_vk.into()),
+                (
+                    v2::IDP_KID.to_vec(),
+                    IdentityKey::from(*v2::idp_key().verifying_key()),
+                ),
+                (PQ_KID.to_vec(), ml_dsa_keypair().1),
             ])),
             publishing: gated.then(|| TagPublishing {
                 policy: Arc::new(PublishPolicy {
@@ -1380,6 +1398,7 @@ mod tests {
                 provider: decisions.then(|| Arc::clone(&decider) as SharedDecisionProvider),
                 action: "read".into(),
                 environment: None,
+                audience: Some(PLATFORM.into()),
             },
             publishers: Publishers {
                 mode,
@@ -1397,20 +1416,20 @@ mod tests {
     }
 
     fn token_with(sub: &str, extras: &[(&str, Value)]) -> String {
-        token_for(sub, "arkavo", extras)
+        token_for(sub, &["arkavo", PLATFORM], extras)
     }
 
-    fn token_for(sub: &str, aud: &str, extras: &[(&str, Value)]) -> String {
+    fn token_for(sub: &str, auds: &[&str], extras: &[(&str, Value)]) -> String {
         let (sk, _) = keypair();
         // One reading of the clock: two could straddle a second and make
         // the token live 3601 s, over the publisher limit.
         let now = now_secs();
-        mint_with_aud(
+        mint_with_auds(
             &sk,
             b"kid-1",
             "https://identity.test",
             sub,
-            aud,
+            auds,
             now,
             now + 3600,
             extras,
@@ -1429,12 +1448,12 @@ mod tests {
     /// An operator's service CWT, as the moderation API admits one:
     /// allowlisted client, `aud` naming it, role service-account.
     fn operator_token() -> String {
+        operator_token_for(&["moderation"])
+    }
+
+    fn operator_token_for(auds: &[&str]) -> String {
         let roles = Value::Array(vec![Value::Text("service-account".into())]);
-        token_for(
-            "client:moderation",
-            "moderation",
-            &[("arkavo_roles", roles)],
-        )
+        token_for("client:moderation", auds, &[("arkavo_roles", roles)])
     }
 
     fn patreon(role: &str, campaign_id: Option<&str>) -> Value {
@@ -1526,12 +1545,13 @@ mod tests {
 
     /// The precondition a client sends after reading `sub`'s catalog with
     /// `GET`: `If-Match` with its `ETag`, or `If-None-Match: *` after a 404.
-    /// It reads with an operator token. On a gated harness that skips the
-    /// reader decision; `harness_ungated` admits no operator, so the stub
+    /// It reads with an operator token that also names the platform. On a
+    /// gated harness that skips the reader decision; `harness_ungated` admits no operator, so the stub
     /// decider is asked (and counts the read in `asked`), and it permits
     /// unless the test changed its answer.
     async fn read_precondition(h: &Harness, sub: &str) -> (header::HeaderName, String) {
-        let r = get_as(h, sub, Some(&operator_token())).await;
+        let operator = operator_token_for(&["moderation", PLATFORM]);
+        let r = get_as(h, sub, Some(&operator)).await;
         match r.status {
             StatusCode::OK => (
                 header::IF_MATCH,
@@ -1646,6 +1666,55 @@ mod tests {
         let r = get_as(&h, "someone-else", None).await;
         assert_eq!(r.status, StatusCode::UNAUTHORIZED);
         assert!(h.decider.asked.lock().unwrap().is_empty());
+    }
+
+    /// A verified token for another audience only, such as the IdP's
+    /// long-lived registration token (`arkavo`), reads nothing.
+    #[tokio::test]
+    async fn reads_need_the_platform_audience() {
+        let h = ingested().await;
+        assert_eq!(publish(&h, 1, &envelope(1)).await.status, StatusCode::OK);
+        for auds in [&["arkavo"][..], &["arkavo:devicecheck"], &[]] {
+            let r = get_as(&h, SUB, Some(&token_for(SUB, auds, &[]))).await;
+            assert_eq!(
+                (r.status, r.error().as_str()),
+                (StatusCode::UNAUTHORIZED, "invalid token"),
+                "{auds:?}"
+            );
+        }
+        assert!(h.decider.asked.lock().unwrap().is_empty());
+        let session = token_for(SUB, &["arkavo", PLATFORM], &[]);
+        assert_eq!(get_as(&h, SUB, Some(&session)).await.status, StatusCode::OK);
+    }
+
+    /// A publish and a read as they are once the IdP signs with ML-DSA-87:
+    /// the token and the bundle's attestation both under that key.
+    #[tokio::test]
+    async fn a_catalog_signed_in_with_ml_dsa_87_publishes_and_reads() {
+        use coset::{CborSerializable, CoseSign1, TaggedCborSerializable};
+        let pq_token = |sub: &str| {
+            let cwt = URL_SAFE_NO_PAD.decode(token(sub)).unwrap();
+            let (tag, sign1) = cwt.split_at(2);
+            let sign1 = resign(CoseSign1::from_slice(sign1).unwrap());
+            URL_SAFE_NO_PAD.encode([tag, &sign1.to_vec().unwrap()].concat())
+        };
+        let h = ingested().await;
+        let document = envelope(1);
+        let mut bundle = signed(1, &document, &index());
+        let attestation = URL_SAFE_NO_PAD.decode(&bundle.credential).unwrap();
+        let attestation = resign(CoseSign1::from_tagged_slice(&attestation).unwrap())
+            .to_tagged_vec()
+            .unwrap();
+        // More than the 4 KiB an ES256 attestation was held to.
+        assert!(attestation.len() > 4096);
+        bundle.credential = URL_SAFE_NO_PAD.encode(attestation);
+
+        let r = put(&h, SUB, &pq_token(SUB), body(&document, &bundle)).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+        let r = get_as(&h, SUB, Some(&pq_token(READER))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.error());
+        // The client gets the bundle back to verify for itself.
+        assert_eq!(r.json(), serde_json::to_value(&bundle).unwrap());
     }
 
     #[tokio::test]
@@ -1843,9 +1912,21 @@ mod tests {
         assert!(h.decider.asked.lock().unwrap().is_empty());
         // Anything less is decided like a person.
         for other in [
-            token_for("client:moderation", "arkavo", &roles("service-account")),
-            token_for("client:other", "other", &roles("service-account")),
-            token_for("client:moderation", "moderation", &roles("viewer")),
+            token_for(
+                "client:moderation",
+                &["arkavo", PLATFORM],
+                &roles("service-account"),
+            ),
+            token_for(
+                "client:other",
+                &["other", PLATFORM],
+                &roles("service-account"),
+            ),
+            token_for(
+                "client:moderation",
+                &["moderation", PLATFORM],
+                &roles("viewer"),
+            ),
         ] {
             assert_eq!(
                 get_as(&h, SUB, Some(&other)).await.status,

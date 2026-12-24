@@ -552,6 +552,8 @@ async fn main() -> Result<()> {
                 provider: provider.clone(),
                 action: node.config.catalog.authz.action.clone(),
                 environment: environment.clone(),
+                audience: Some(node.config.catalog.authz.reader_audience.clone())
+                    .filter(|a| !a.is_empty()),
             },
             catalogs_v2_api::Publishers {
                 mode: pub_cfg.catalog_decisions,
