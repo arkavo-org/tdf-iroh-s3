@@ -323,14 +323,16 @@ async fn request_deletion(
 
 /// The log filter when `RUST_LOG` isn't set. The service's: the store's
 /// garbage collector logs at info each time it skips a run, which it does
-/// every interval while no refused blob is waiting for deletion. An
+/// every interval while no refused blob is waiting for deletion; and iroh's
+/// warnings can name a peer's IP address, which the node doesn't keep (its
+/// errors name only iroh's own mapped addresses). An
 /// operator command's: `aws_config` logs the credentials it loads at info,
 /// access key ID included.
 fn default_filter(operator: bool) -> &'static str {
     if operator {
         "info,aws_config=warn"
     } else {
-        "info,iroh_blobs::store::gc=warn"
+        "info,iroh=error,iroh_blobs=info,iroh_blobs::store::gc=warn,noq=error"
     }
 }
 
@@ -845,7 +847,50 @@ async fn decision_provider(config: &Config) -> Result<Option<SharedDecisionProvi
 
 #[cfg(test)]
 mod tests {
-    use super::{decision_provider, lower_uuid};
+    use super::{decision_provider, default_filter, lower_uuid};
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::EnvFilter;
+
+    /// Collects what the filter lets through.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_service_log_leaves_out_iroh_lines_that_name_a_peer_address() {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let logs = tracing_subscriber::fmt()
+            .with_env_filter(EnvFilter::new(default_filter(false)))
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(logs, || {
+            // As iroh 1.6 writes them (remote_state.rs, socket.rs).
+            tracing::warn!(target: "iroh::socket::remote_map::remote_state",
+                addr = "203.0.113.9:4433", "failed to ping path");
+            tracing::warn!(target: "iroh::socket", src = "203.0.113.9:4433", "received datagram");
+            tracing::warn!(target: "noq_proto::connection", remote = "203.0.113.9:4433", "path");
+            tracing::error!(target: "iroh::endpoint", "iroh error");
+            tracing::info!(target: "iroh_blobs::store", "blobs info");
+            tracing::info!(target: "tdf_iroh_s3::node", "node info");
+            tracing::warn!(target: "aws_smithy_runtime", "aws warning");
+        });
+        let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+        assert!(!log.contains("203.0.113.9"), "{log}");
+        for kept in ["iroh error", "blobs info", "node info", "aws warning"] {
+            assert!(log.contains(kept), "{kept} missing from {log}");
+        }
+    }
 
     fn authz_config(protocol: &str, entity_mode: &str) -> tdf_iroh_s3::config::Config {
         toml::from_str(&format!(
