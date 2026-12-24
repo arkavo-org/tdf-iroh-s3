@@ -43,7 +43,8 @@ pub fn subject_id_bind(s: &str) -> &str {
 const KEY_REFRESH_MIN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// A key set older than this is fetched again before use, so a key the IdP
-/// stopped listing stops verifying without a restart.
+/// stopped listing stops verifying without a restart. While that fetch fails,
+/// nothing verifies: a withdrawn key must not outlive an IdP outage.
 const KEY_MAX_AGE: Duration = Duration::from_secs(300);
 
 /// After a failed fetch, further ones fail fast for this long.
