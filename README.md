@@ -164,16 +164,13 @@ client_id = "catalog-node"
 # environment_region is asserted by this node as an environment NPE in the
 # decision entity chain; clients can never supply environment claims.
 environment_region = "us-east-1"
-# Entity presentation, contract-verified against the platform source:
-# "claims" (default) sends an entityChain of claims-bearing entities built
-# from claims this node extracts from verified CWTs (arkavo_entitlements,
-# then arkavo_patreon, patreon_user_id and email) — the platform PDP
-# resolves every chain entity through the ERS, which derives the subject's
-# entitlements from arkavo_entitlements (opentdf-platform#69).
-# "token" sends entityIdentifier.token, which only works for JWT IdPs
-# (the ERS token parser rejects CWTs). Environment entities are filtered
-# by the platform's decision flow today; they are forwarded for
-# forward-compatibility.
+# Entity presentation. "claims" (default) sends an entityChain. Over
+# opentdf-v2 the person goes as the token they presented
+# (arkavo_subject_token) and each device as its DeviceCheck token; the
+# platform verifies both. That needs a platform whose composite resolver
+# reads arkavo_subject_token, and caller tokens whose aud names the
+# platform. Over authzen the person goes as claims this node verified.
+# "token" sends entityIdentifier.token, for JWT IdPs only.
 #
 # "claims" is the default. With protocol = "opentdf-v2" the node refuses
 # to start with entity_mode = "token": its callers' tokens are CWTs, which

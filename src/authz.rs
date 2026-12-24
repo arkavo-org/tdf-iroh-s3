@@ -9,28 +9,16 @@
 //! - `opentdf-v2`: [`ConnectAuthzClient`] calls the platform's OpenTDF
 //!   authorization service (authorization.v2 `GetDecisionMultiResource`)
 //!   directly, over ConnectRPC's JSON mapping (a plain HTTP POST of the
-//!   proto-JSON request — no codegen). It sends exactly what the facade
-//!   sends upstream (arkavo-rs `authzen::translate`), so the answers are
-//!   the same: the person's allowlisted claims, each device as its
-//!   DeviceCheck token alone, the environment's allowlisted claims.
+//!   proto-JSON request — no codegen). The person goes as the token they
+//!   presented, unchanged, and each device as its DeviceCheck token; the
+//!   platform verifies both itself. The environment goes as its allowlisted
+//!   claims.
 //!
-//! ## Contract (verified against the platform source)
+//! This node verifies the person's token too, before it asks, but decides
+//! nothing from it and sends no claim of its own about the person.
 //!
-//! `JustInTimePDP.resolveEntitiesFromEntityChain` round-trips every chain
-//! entity through ERS `ResolveEntities`, and the Patreon ERS resolves
-//! `Entity_Claims` entities via `resolveFromClaims` (lookup order:
-//! `patreon_access_token` → `patreon_user_id` → `email` →
-//! `preferred_username`). So the default request shape is an entityChain
-//! whose SUBJECT entity carries claims this node extracted from the
-//! *verified* PE CWT (`arkavo_patreon.patreon_user_id`, `email`).
-//!
-//! Two contract facts that shape this client:
-//! - `entityIdentifier.token` is parsed by the ERS with a JWT parser —
-//!   Arkavo CWTs (CBOR) fail that parse, so token mode only works for
-//!   JWT-issuing IdPs (kept available via config for that case).
-//! - CATEGORY_ENVIRONMENT entities are *skipped* by the decision flow
-//!   (`skipEnvironmentEntities=true`); NPE device/environment entities are
-//!   forwarded for forward-compatibility but do not affect decisions yet.
+//! `entityIdentifier.token` is not used for Arkavo tokens: it has no room for
+//! the devices and the environment.
 //!
 //! Unconfigured ⇒ no provider: catalog reads answer 502
 //! `decision unavailable`, and `pdp` publish decisions fail closed.
@@ -61,9 +49,9 @@ pub enum EntityKind {
 #[derive(Debug, Clone)]
 pub struct ChainEntity {
     pub kind: EntityKind,
-    /// Bearer token (base64url). The subject's is used only in token mode;
-    /// a device's (its DeviceCheck CWT) goes to the AuthZEN PDP, which
-    /// verifies it (arkavo-rs#97). `None` in a chain read back from a stored
+    /// Bearer token (base64url), which the decision service verifies: the
+    /// subject's as they presented it (not sent over AuthZEN), a device's its
+    /// DeviceCheck CWT. `None` in a chain read back from a stored
     /// publish session.
     pub token: Option<String>,
     /// Claims the node asserts for this entity. For the PE these are
@@ -223,9 +211,8 @@ impl DecisionProvider for SharedDecisionProvider {
 /// How the entity identifier is presented to the authorization service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EntityMode {
-    /// entityChain of claims-bearing entities, built from claims this node
-    /// extracted from *verified* CWTs. The contract-verified default for
-    /// Arkavo CWTs.
+    /// entityChain: the person's token and each device's, and the
+    /// environment. The only mode for Arkavo CWTs.
     #[default]
     Claims,
     /// entityIdentifier.token — the platform ERS parses the token itself.
@@ -353,7 +340,9 @@ impl ConnectAuthzClient {
                 }
                 json!({ "token": { "ephemeralId": "pe", "jwt": pe_token } })
             }
-            EntityMode::Claims => json!({ "entityChain": platform_chain(pe, &req.chain) }),
+            EntityMode::Claims => {
+                json!({ "entityChain": platform_chain(pe, &req.chain)? })
+            }
         };
 
         Ok(json!({
@@ -368,17 +357,25 @@ impl ConnectAuthzClient {
     }
 }
 
-/// The entity chain as the facade sends it to the platform (arkavo-rs
-/// `translate::reconstruct_chain`), every entity an Any-wrapped Struct of
-/// claims: the person first (subject category, [`platform_person`]), then
-/// each device as its DeviceCheck token alone (environment category,
-/// `arkavo_device_token`), then the environment's allowlisted claims. The
-/// platform verifies a device's token itself and binds it to the person
-/// by its `iss` and `arkavo_account_id`; a device without a token (a chain
-/// read back from a publish session) is not sent, since the platform would
-/// deny a device it can't bind, and with it the whole chain.
-fn platform_chain(pe: &ChainEntity, chain: &[ChainEntity]) -> Value {
-    let mut entities = vec![claims_entity("e0", true, platform_person(pe))];
+/// The entity chain for the platform, every entity an Any-wrapped Struct of
+/// claims: the person first (subject category), as the token they presented
+/// alone (`arkavo_subject_token`), then each device as its DeviceCheck token
+/// alone (environment category, `arkavo_device_token`), then the
+/// environment's allowlisted claims. The platform verifies each token itself
+/// and binds a device to the person by `iss` and `arkavo_account_id`; a
+/// device without a token (a chain read back from a publish session) is not
+/// sent, since the platform would deny a device it can't bind, and with it
+/// the whole chain. A person without a token can't be asked about.
+fn platform_chain(pe: &ChainEntity, chain: &[ChainEntity]) -> Result<Value> {
+    let person = pe
+        .token
+        .as_deref()
+        .context("subject entity has no token to pass to the platform")?;
+    let mut entities = vec![claims_entity(
+        "e0",
+        true,
+        json!({ SUBJECT_TOKEN_CLAIM: person }),
+    )];
     for token in chain
         .iter()
         .filter(|e| e.kind == EntityKind::Device)
@@ -399,8 +396,11 @@ fn platform_chain(pe: &ChainEntity, chain: &[ChainEntity]) -> Value {
             allowlist_environment(&env.claims),
         ));
     }
-    json!({ "ephemeralId": "chain", "entities": entities })
+    Ok(json!({ "ephemeralId": "chain", "entities": entities }))
 }
+
+/// The claim the subject entity carries the person's token under.
+const SUBJECT_TOKEN_CLAIM: &str = "arkavo_subject_token";
 
 /// The claim a device entity carries its DeviceCheck token under.
 const DEVICE_TOKEN_CLAIM: &str = "arkavo_device_token";
@@ -414,118 +414,6 @@ fn claims_entity(ephemeral_id: &str, subject: bool, claims: Value) -> Value {
             "value": claims,
         },
     })
-}
-
-/// The person's claims as the facade forwards them (arkavo-rs
-/// `translate::pe_claims`): `sub`, `iss`, a non-empty `arkavo_account_id`,
-/// `email`, the allowlisted `arkavo_patreon` and its `patreon_user_id`,
-/// and `arkavo_entitlements` filtered to the definitions the platform's
-/// sources own. Nothing else (`arkavo_roles`, `idp`, `email_verified`,
-/// `client_id` stay here). `iss` and `arkavo_account_id` go as verified:
-/// the platform binds a device to the person by comparing them exactly.
-fn platform_person(pe: &ChainEntity) -> Value {
-    let claims = &pe.claims;
-    let mut out = Map::new();
-    out.insert(
-        "sub".into(),
-        claims.get("sub").cloned().unwrap_or(Value::Null),
-    );
-    insert_claim(&mut out, claims, "iss");
-    if let Some(account) = claims
-        .get("arkavo_account_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        out.insert("arkavo_account_id".into(), json!(account));
-    }
-    insert_claim(&mut out, claims, "email");
-    if let Some(patreon) = claims.get("arkavo_patreon") {
-        let patreon = sanitize_patreon(patreon);
-        if let Some(uid) = patreon.get("patreon_user_id") {
-            out.insert("patreon_user_id".into(), uid.clone());
-        }
-        out.insert("arkavo_patreon".into(), patreon);
-    }
-    if let Some(raw) = claims.get("arkavo_entitlements") {
-        match forwarded_entitlements(raw) {
-            Ok(Some(entitlements)) => {
-                out.insert("arkavo_entitlements".into(), entitlements);
-            }
-            Ok(None) => {}
-            Err(count) => warn!(
-                count,
-                cap = MAX_FORWARDED_ENTITLEMENTS,
-                "Dropping the forwarded arkavo_entitlements: over the cap"
-            ),
-        }
-    }
-    Value::Object(out)
-}
-
-/// Over this many forwarded entitlements, none is forwarded (arkavo-rs
-/// `cwt_subject::MAX_FORWARDED_ENTITLEMENTS`).
-const MAX_FORWARDED_ENTITLEMENTS: usize = 256;
-
-/// The Patreon attribute namespace.
-const PATREON_ATTR_PREFIX: &str = "https://patreon.arkavo.com/attr/";
-
-/// The creator-publishing entitlement (the platform's `identity-core`
-/// source).
-const PUBLISH_ENTITLEMENT: &str = "https://patreon.arkavo.com/attr/arkavo-creator/value/publish";
-
-/// The per-creator attribute identity mints into an account's own tokens.
-const CREATOR_ATTR_PREFIX: &str = "https://arkavo.net/attr/creator/value/";
-
-/// `arkavo_entitlements` as the facade forwards them (arkavo-rs
-/// `cwt_subject::sanitize_patreon_entitlements`): lowercased, only
-/// `campaign/value/<digits>`, `campaign-tier/value/<digits>_<[a-z0-9-]+>`
-/// and `arkavo-creator/value/publish` under the Patreon namespace and
-/// `https://arkavo.net/attr/creator/value/<uuid>`, de-duplicated in order.
-/// `Ok(None)` for no array or nothing left; `Err(count)` over
-/// [`MAX_FORWARDED_ENTITLEMENTS`], which forwards none (never truncated).
-fn forwarded_entitlements(raw: &Value) -> Result<Option<Value>, usize> {
-    let Some(all) = raw.as_array() else {
-        return Ok(None);
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for fqn in all.iter().filter_map(Value::as_str) {
-        let fqn = fqn.to_ascii_lowercase();
-        if is_forwarded_entitlement(&fqn) && seen.insert(fqn.clone()) {
-            out.push(Value::String(fqn));
-        }
-    }
-    if out.is_empty() {
-        return Ok(None);
-    }
-    if out.len() > MAX_FORWARDED_ENTITLEMENTS {
-        return Err(out.len());
-    }
-    Ok(Some(Value::Array(out)))
-}
-
-fn is_forwarded_entitlement(fqn: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let slug = |s: &str| {
-        !s.is_empty()
-            && s.bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    };
-    if fqn == PUBLISH_ENTITLEMENT {
-        return true;
-    }
-    if let Some(account) = fqn.strip_prefix(CREATOR_ATTR_PREFIX) {
-        return crate::catalog_metadata::is_lower_uuid(account);
-    }
-    let Some(rest) = fqn.strip_prefix(PATREON_ATTR_PREFIX) else {
-        return false;
-    };
-    if let Some(id) = rest.strip_prefix("campaign/value/") {
-        return digits(id);
-    }
-    rest.strip_prefix("campaign-tier/value/")
-        .and_then(|v| v.split_once('_'))
-        .is_some_and(|(id, s)| digits(id) && slug(s))
 }
 
 #[derive(Deserialize)]
@@ -1113,13 +1001,12 @@ mod tests {
         )
     }
 
+    /// The person goes as the token they presented, and nothing the node read
+    /// from it goes beside it.
     #[test]
-    fn claims_mode_sends_subject_claims_chain() {
-        // The contract-verified default: the PE travels as Entity_Claims
-        // carrying the identifiers the Patreon ERS resolves
-        // (patreon_user_id / email), wrapped as an Any Struct.
-        let req = DecisionRequest {
-            chain: vec![pe("tok-abc")],
+    fn the_person_goes_as_their_token_alone() {
+        let req = |chain| DecisionRequest {
+            chain,
             action: "read".into(),
             resource_type: ResourceType::CatalogItem,
             resources: vec![(
@@ -1127,124 +1014,36 @@ mod tests {
                 vec!["https://p.example/attr/tier/value/gold".into()],
             )],
         };
-        let body = client(EntityMode::Claims).build_request(&req).unwrap();
-        let entities = body["entityIdentifier"]["entityChain"]["entities"]
-            .as_array()
+        let body = client(EntityMode::Claims)
+            .build_request(&req(vec![pe("tok-abc")]))
             .unwrap();
-        assert_eq!(entities.len(), 1);
-        assert_eq!(entities[0]["category"], "CATEGORY_SUBJECT");
         assert_eq!(
-            entities[0]["claims"]["@type"],
-            "type.googleapis.com/google.protobuf.Struct"
+            body["entityIdentifier"]["entityChain"]["entities"],
+            json!([{
+                "ephemeralId": "e0",
+                "category": "CATEGORY_SUBJECT",
+                "claims": {
+                    "@type": "type.googleapis.com/google.protobuf.Struct",
+                    "value": {"arkavo_subject_token": "tok-abc"},
+                },
+            }])
         );
-        assert_eq!(entities[0]["claims"]["value"]["patreon_user_id"], "p-1");
         assert_eq!(body["action"]["name"], "read");
         assert_eq!(body["resources"][0]["ephemeralId"], "hash1");
         assert_eq!(
             body["resources"][0]["attributeValues"]["fqns"][0],
             "https://p.example/attr/tier/value/gold"
         );
-    }
-
-    /// The person as the facade forwards it upstream: only the claims the
-    /// platform reads, `arkavo_patreon` allowlisted (no tokens, and
-    /// `campaign_id` only for a creator), `patreon_user_id` from it, and the
-    /// entitlements the platform's sources own.
-    #[test]
-    fn the_person_goes_as_the_facade_sends_it() {
-        let creator = "550e8400-e29b-41d4-a716-446655440000";
-        let mut person = pe("tok");
-        person.claims = json!({
-            "sub": "arkavo:u1",
-            "iss": "https://identity.test",
-            "arkavo_account_id": "acct-1",
-            "email": "a@example.com",
-            "email_verified": true,
-            "idp": "apple",
-            "arkavo_roles": ["creator"],
-            "client_id": "app",
-            "patreon_user_id": "top-level",
-            "arkavo_patreon": {
-                "role": "patron",
-                "patreon_user_id": "p-1",
-                "memberships": [{"campaign_id": "7", "tier": "gold"}],
-                "campaign_id": "7",
-                "access_token": "oauth-secret",
-            },
-            "arkavo_entitlements": [
-                "https://patreon.arkavo.com/attr/campaign/value/7",
-                "HTTPS://PATREON.ARKAVO.COM/ATTR/CAMPAIGN/VALUE/7",
-                "https://patreon.arkavo.com/attr/campaign-tier/value/7_gold-1",
-                "https://patreon.arkavo.com/attr/arkavo-creator/value/publish",
-                format!("https://arkavo.net/attr/creator/value/{creator}"),
-                "https://arkavo.net/attr/creator/value/not-a-uuid",
-                "https://patreon.arkavo.com/attr/campaign/value/x7",
-                "https://example.com/attr/other/value/v",
-            ],
-        });
-        let body = client(EntityMode::Claims)
-            .build_request(&DecisionRequest {
-                chain: vec![person],
-                action: "read".into(),
-                resource_type: ResourceType::CatalogItem,
-                resources: vec![("h".into(), vec!["https://x.example/attr/a/value/b".into()])],
-            })
-            .unwrap();
-        assert_eq!(
-            body["entityIdentifier"]["entityChain"]["entities"][0]["claims"]["value"],
-            json!({
-                "sub": "arkavo:u1",
-                "iss": "https://identity.test",
-                "arkavo_account_id": "acct-1",
-                "email": "a@example.com",
-                "patreon_user_id": "p-1",
-                "arkavo_patreon": {
-                    "role": "patron",
-                    "patreon_user_id": "p-1",
-                    "memberships": [{"campaign_id": "7", "tier": "gold"}],
-                },
-                "arkavo_entitlements": [
-                    "https://patreon.arkavo.com/attr/campaign/value/7",
-                    "https://patreon.arkavo.com/attr/campaign-tier/value/7_gold-1",
-                    "https://patreon.arkavo.com/attr/arkavo-creator/value/publish",
-                    format!("https://arkavo.net/attr/creator/value/{creator}"),
-                ],
-            })
-        );
         assert_eq!(body["fulfillableObligationFqns"], json!([]));
 
-        // A creator keeps its campaign_id.
-        let mut creator_pe = pe("tok");
-        creator_pe.claims["arkavo_patreon"] = json!({"role": "creator", "campaign_id": "7"});
-        let value = platform_person(&creator_pe);
-        assert_eq!(
-            value["arkavo_patreon"],
-            json!({"role": "creator", "campaign_id": "7"})
-        );
+        // Without the token nothing is asked, rather than asked by claims.
+        let mut person = pe("tok-abc");
+        person.token = None;
         assert!(
-            value.get("patreon_user_id").is_none(),
-            "only from arkavo_patreon"
+            client(EntityMode::Claims)
+                .build_request(&req(vec![person]))
+                .is_err()
         );
-    }
-
-    #[test]
-    fn entitlements_over_the_cap_are_not_forwarded() {
-        let many: Vec<String> = (0..=MAX_FORWARDED_ENTITLEMENTS)
-            .map(|i| format!("https://patreon.arkavo.com/attr/campaign/value/{i}"))
-            .collect();
-        assert_eq!(
-            forwarded_entitlements(&json!(many)),
-            Err(MAX_FORWARDED_ENTITLEMENTS + 1)
-        );
-        let mut person = pe("tok");
-        person.claims["arkavo_entitlements"] = json!(many);
-        assert!(
-            platform_person(&person)
-                .get("arkavo_entitlements")
-                .is_none()
-        );
-        assert_eq!(forwarded_entitlements(&json!([])), Ok(None));
-        assert_eq!(forwarded_entitlements(&json!("not a list")), Ok(None));
     }
 
     /// A device goes as its DeviceCheck token alone; one without a token
