@@ -119,13 +119,17 @@ enum Command {
     ///
     /// Builds the node's decision client from `[catalog.authz]` (its
     /// protocol and service credential, the secret from SSM as at start)
-    /// and asks `--action` on one resource carrying `--fqn`, for a person
-    /// `tdf-iroh-s3-probe` under `[http] expected_issuer`, with the node's
+    /// and asks `--action` on one resource carrying `--fqn`, with the node's
     /// environment. Prints `permit`, or `deny` and the reason; a deny is
     /// the expected answer and shows the round trip works. Exits 1 if the
-    /// service doesn't answer. Prints no token or claim. With --account-id
-    /// the person also carries that `arkavo_account_id`, for a grant to
-    /// every signed-in person: use an id no account has.
+    /// service doesn't answer. Prints no token or claim.
+    ///
+    /// Over `opentdf-v2` the person is the token in the environment variable
+    /// PROBE_PERSON_TOKEN, or without it a placeholder that no issuer signed,
+    /// which is always denied. Over `authzen` it is `tdf-iroh-s3-probe` under
+    /// `[http] expected_issuer`, and with --account-id it also carries that
+    /// `arkavo_account_id`, for a grant to every signed-in person: use an id
+    /// no account has.
     ProbeDecision {
         /// The action asked: `read` (catalog reads) or `publish`.
         #[arg(long, default_value = "read")]
@@ -133,8 +137,8 @@ enum Command {
         /// The attribute value FQN the resource carries.
         #[arg(long)]
         fqn: String,
-        /// An `arkavo_account_id` for the synthetic person: a lowercase
-        /// UUID that identity never assigns.
+        /// An `arkavo_account_id` for the synthetic person (`authzen` only):
+        /// a lowercase UUID that identity never assigns.
         #[arg(long, value_parser = lower_uuid)]
         account_id: Option<String>,
     },
@@ -691,6 +695,20 @@ async fn probe_decision(
     use tdf_iroh_s3::authz::{
         ChainEntity, DecisionProvider, DecisionRequest, EntityKind, ResourceType,
     };
+    let by_token =
+        config.catalog.authz.protocol.parse::<AuthzProtocol>() == Ok(AuthzProtocol::OpentdfV2);
+    anyhow::ensure!(
+        !(by_token && account_id.is_some()),
+        "--account-id works only over authzen: over opentdf-v2 the platform reads the person from \
+         their token (PROBE_PERSON_TOKEN)"
+    );
+    let token = by_token.then(|| {
+        std::env::var("PROBE_PERSON_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "tdf-iroh-s3-probe".to_string())
+    });
     let provider = decision_provider(config)
         .await?
         .context("[catalog.authz] endpoint unset: no decision service to ask")?;
@@ -703,7 +721,7 @@ async fn probe_decision(
     }
     let mut chain = vec![ChainEntity {
         kind: EntityKind::Subject,
-        token: None,
+        token,
         claims: person,
     }];
     if let Some(env) = environment_entity(&config.catalog.authz) {

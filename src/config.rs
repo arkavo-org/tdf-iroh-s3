@@ -162,9 +162,9 @@ pub struct AuthzConfig {
     #[serde(default)]
     pub environment_region: String,
     /// How entities are presented to the authorization service:
-    /// "claims" (default) sends an entityChain of claims-bearing entities
-    /// built from claims this node extracted from verified CWTs — the
-    /// shape the platform's ERS resolves for Arkavo tokens. "token" sends
+    /// "claims" (default) sends an entityChain: over opentdf-v2 the
+    /// person's token and each device's, which the platform verifies; over
+    /// authzen claims this node extracted from verified CWTs. "token" sends
     /// `entityIdentifier.token` for JWT-issuing IdPs (the platform's ERS
     /// token parser rejects CWTs).
     #[serde(default)]
@@ -172,7 +172,7 @@ pub struct AuthzConfig {
     /// Decision protocol: `"authzen"` (default, AuthZEN Access Evaluations
     /// through the facade, after well-known discovery) or `"opentdf-v2"`
     /// (the platform's authorization service directly: ConnectRPC JSON
-    /// `GetDecisionMultiResource`, sending what the facade sends upstream;
+    /// `GetDecisionMultiResource`;
     /// `entity_mode` must be `claims`).
     #[serde(default = "default_authz_protocol")]
     pub protocol: String,
