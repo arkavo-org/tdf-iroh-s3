@@ -313,6 +313,7 @@ fn apply(requests: &mut Requests, stored: &Requests, t: &Transition) {
                     source: Source::Transition,
                     state: State::Pending,
                     deleted_at: None,
+                    account_deleted: false,
                 },
             );
         }
@@ -560,6 +561,7 @@ mod tests {
                 source: Source::Transition,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             }
         );
     }
@@ -612,6 +614,7 @@ mod tests {
             source: Source::Transition,
             state: State::Deleted,
             deleted_at: Some(500),
+            account_deleted: false,
         };
         for (at, state) in [
             (200, State::Deleted),

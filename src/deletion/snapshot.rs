@@ -649,6 +649,7 @@ mod tests {
                     source: Source::Observed,
                     state: State::Pending,
                     deleted_at: None,
+                    account_deleted: false,
                 })
                 .unwrap(),
             ),

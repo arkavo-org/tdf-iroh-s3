@@ -130,11 +130,12 @@ struct Cloud {
     writes: Vec<String>,
     /// The tables looked up.
     tables: BTreeSet<String>,
+    lookups: usize,
 }
 
 /// A loopback stand-in for S3 and DynamoDB at once. S3 holds one recording,
 /// `HASH`, and its owner record, [`ACCOUNT`]'s; every table says [`ACCOUNT`]
-/// is deleted.
+/// is deleted, but `unsure` only once.
 async fn one_deleted_owner() -> (String, Arc<Mutex<Cloud>>) {
     let owner = serde_json::json!({"hash": HASH, "subject": ACCOUNT, "endpointId": "e", "at": 1});
     let cloud = Arc::new(Mutex::new(Cloud {
@@ -155,10 +156,13 @@ async fn one_deleted_owner() -> (String, Arc<Mutex<Cloud>>) {
                 assert_eq!(target, "DynamoDB_20120810.GetItem");
                 let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
                 let table = asked["TableName"].as_str().unwrap().to_string();
+                cloud.lookups += 1;
+                let mut row = serde_json::json!({"user_id": {"S": ACCOUNT}});
+                if table != "unsure" || cloud.lookups == 1 {
+                    row["deleted_at"] = serde_json::json!({"N": "1791200000"});
+                }
                 cloud.tables.insert(table);
-                return axum::Json(serde_json::json!({"Item": {
-                    "user_id": {"S": ACCOUNT}, "deleted_at": {"N": "1791200000"}}}))
-                .into_response();
+                return axum::Json(serde_json::json!({"Item": row})).into_response();
             }
             let key = uri.path().trim_start_matches('/');
             let key = key.strip_prefix("b/").unwrap_or("");
@@ -280,6 +284,17 @@ async fn the_sweep_erases_a_deleted_accounts_recording() {
             assert_eq!(stored, Vec::<&String>::new(), "{stdout}");
         }
     }
+}
+
+/// A table that says deleted, then live, fails the command, though the run
+/// finishes: the job's alarm is for a failed run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_contradicts_itself_fails_the_command() {
+    let table = "[deletion]\naccounts_table = \"unsure\"\n";
+    let (ok, stdout, stderr, cloud) = sweep_deletions(table, &["--delete"]).await;
+    assert!(!ok, "{stdout}{stderr}");
+    assert!(stdout.contains(" 0 failed\n"), "it finished: {stdout}");
+    assert!(cloud.objects.contains_key(&format!("blobs/{HASH}")));
 }
 
 /// Without the section the check is off, and the report says so, wherever

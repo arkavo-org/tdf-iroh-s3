@@ -258,7 +258,12 @@ It reads one row at a time, by the account's id (`GetItem`, key `user_id`), and 
 - **Until the next run** the catalog stays readable to those entitled to it: nothing hides it at the deletion itself. Run the sweep daily.
 - **A wrong setting shows:** a blank or missing table name, a misspelt key, or a section the config file shouldn't have (`[deletions]`) stops the command. With no `[deletion]` section, the name put under another one included, the report starts with `accounts not looked up: no [deletion] accounts_table`.
 - **If an account reads live again,** the pending marked requests are withdrawn, blocked and suspended or not: `account <sub>: live, <n> deletion requests withdrawn`. Identity never undoes a deletion, so this is the trace of a run that read the wrong table. An operator's own requests stay; `request-deletion` replaces a marked one with the operator's.
-- **An older build** can't read a marked request: its `sweep-deletions` and `request-deletion` abort while one is stored.
+  The run finishes, then exits 1, so that a failed-run alarm fires: check the table's name.
+- **If an account reads deleted, then otherwise, in one run,** nothing more of it goes in that run, whatever it reads next: `account <sub>: read as deleted, then not`. The run finishes, then exits 1.
+- **To turn the check off, remove the `[deletion]` section and keep the build.** An older build can't read a marked request: while one is stored, its `sweep-deletions` and `request-deletion` abort before they delete anything, every time. If an older build must run:
+  1. With this build and the right table, run `sweep-deletions --delete`, then again more than an hour later, so that what is due goes and its records are verified and removed.
+  2. Delete by hand each record under `deletion-requests/` that still has `"accountDeleted"`.
+  3. **Never edit the field out of a record.** Without it the record is an operator's request, and erases a live account's files while its catalog block and suspension stand.
 - **What lands afterwards,** from a token issued before the deletion, goes in the next run.
 - **The report** starts with a line per deleted account that still has something stored, before any item: `account <sub>: deleted (deletedAt <unix seconds>), <n> recordings`, `<n>` counting blocked ones too. Its items follow with everyone's (`deleted subject <sub>`, `deleted recording <hash>`, `deleted envelope <hash>`; `would delete` in a dry run).
 

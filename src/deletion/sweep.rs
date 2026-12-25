@@ -178,6 +178,10 @@ pub struct Report {
     /// Items that failed, and a failed final read. Any makes
     /// `sweep-deletions` exit nonzero.
     pub failures: usize,
+    /// Accounts once read as deleted, in this run or an earlier one, that
+    /// now read otherwise: the sign of a wrong table. Any makes
+    /// `sweep-deletions` exit nonzero.
+    pub doubtful: usize,
     pub dry_run: bool,
 }
 
@@ -211,6 +215,15 @@ impl Report {
         self.lines.push(format!(
             "account {sub}: live, {requests} deletion requests withdrawn"
         ));
+        self.doubtful += 1;
+    }
+
+    /// An account that read deleted first in this run and otherwise later:
+    /// a line after the items'.
+    fn doubted(&mut self, sub: &str) {
+        self.lines
+            .push(format!("account {sub}: read as deleted, then not"));
+        self.doubtful += 1;
     }
 
     /// A due recording pushed again since the drops that had it due
@@ -330,7 +343,12 @@ pub async fn sweep<O: ObjectStore>(
         dry_run: !delete,
         ..Report::default()
     };
-    match run(&mut Reader::new(store, accounts), delete, now, &mut report).await {
+    let mut reader = Reader::new(store, accounts);
+    let ran = run(&mut reader, delete, now, &mut report).await;
+    for sub in reader.doubted() {
+        report.doubted(&sub);
+    }
+    match ran {
         Ok(()) => Ok(report),
         Err(error) => Err(Aborted { report, error }),
     }
@@ -1957,6 +1975,7 @@ mod tests {
                 source: Source::Transition,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
     }
@@ -2754,6 +2773,7 @@ mod tests {
                 source: Source::Transition,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             }
         );
         assert!(
@@ -2796,6 +2816,7 @@ mod tests {
             source: Source::Observed,
             state: State::Pending,
             deleted_at: None,
+            account_deleted: false,
         };
         assert_eq!(
             record::<EnvelopeRequest>(&m, &envelope_key(&e1)).await,
@@ -2906,6 +2927,7 @@ mod tests {
                 source: Source::Observed,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             }
         );
 
@@ -3008,6 +3030,7 @@ mod tests {
                 source: Source::Observed,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
         let pointer = format!("catalog-pointers/{U}");
@@ -4403,6 +4426,7 @@ mod tests {
                     source: Source::Transition,
                     state: State::Deleted,
                     deleted_at: Some(deleted_at),
+                    account_deleted: false,
                 },
             );
         }
@@ -4868,6 +4892,7 @@ mod tests {
                     source: Source::Observed,
                     state: State::Pending,
                     deleted_at: None,
+                    account_deleted: false,
                 },
             );
 
@@ -5419,6 +5444,23 @@ mod tests {
             FakeAccounts::new(&[(U, Account::Deleted(AT)), (U2, Account::Live)])
         }
 
+        fn live() -> FakeAccounts {
+            FakeAccounts::new(&[(U, Account::Live), (U2, Account::Live)])
+        }
+
+        /// `sub`'s envelope `doc`, back in the bucket after its deletion:
+        /// its objects, and its tombstone from just now.
+        fn returned_envelope(m: &MemObjects, sub: &str, doc: &[u8]) -> String {
+            let hash = envelope(m, sub, doc);
+            put(
+                m,
+                &envelope_key(&hash),
+                json!({"hash": hash, "owner": sub, "supersededAt": 1, "source": "transition",
+                       "state": "deleted", "deletedAt": NOW}),
+            );
+            hash
+        }
+
         /// Everything `sub` can have stored, all within the grace: a listed
         /// recording, one it dropped a minute ago, one it pushed and never
         /// published, two envelopes, two pointer versions, both publishes'
@@ -5757,6 +5799,7 @@ mod tests {
                 let report = sweep(&m, &live, true, NOW).await;
                 assert!(has(&report, &line), "{report}");
                 assert_eq!((report.deleted, report.failures), (0, 0), "{report}");
+                assert_eq!((dry.doubtful, report.doubtful), (1, 1), "{report}");
                 assert!(gone(&m, &subject_key(U)).await);
                 assert!(gone(&m, &operator_key(U, &ours[0])).await);
                 assert!(!gone(&m, &operator_key(U, &ours[1])).await);
@@ -5774,7 +5817,7 @@ mod tests {
             for (accounts, earlier) in [
                 (off, true),
                 (Some(no_row), true),
-                (Some(deleted().deleted_once(U)), false),
+                (Some(live().first(U, &[Account::Deleted(AT)])), false),
             ] {
                 let m = bucket();
                 let ours = ours();
@@ -5793,6 +5836,80 @@ mod tests {
                     }
                 }
                 assert!(m.get(&pointer_of(U)).await.unwrap().is_some(), "{report}");
+            }
+        }
+
+        /// Once an account reads anything but deleted, it isn't for the rest
+        /// of the run, whatever it reads next; the run says so.
+        #[tokio::test]
+        async fn an_account_read_otherwise_once_is_left_alone() {
+            for then in [Account::Live, Account::NoRecord] {
+                let m = bucket();
+                let ours = ours();
+                stored(&m, U, refs(&ours));
+                let accounts = deleted().first(U, &[Account::Deleted(AT), then]);
+                let report = sweep(&m, &accounts, true, NOW).await;
+                assert_eq!((report.deleted, report.failures), (0, 0), "{report}");
+                assert_eq!(report.doubtful, 1, "{report}");
+                let line = format!("account {U}: read as deleted, then not");
+                assert!(has(&report, &line), "{report}");
+                for hash in &ours {
+                    for key in recording_keys(hash) {
+                        assert!(m.get(&key).await.unwrap().is_some(), "{key}: {report}");
+                    }
+                }
+            }
+        }
+
+        /// An envelope that came back is asked for on the account's word
+        /// alone: nothing goes once it reads live, then or later.
+        #[tokio::test]
+        async fn a_live_accounts_returned_envelope_stays() {
+            let m = bucket();
+            let hash = returned_envelope(&m, U, b"doc");
+            let accounts = live().first(U, &[Account::Deleted(AT)]);
+            let document = format!("catalog-documents/{hash}");
+            for (day, withdrawn) in [(0, false), (1, true)] {
+                let now = NOW + day * 86_400;
+                m.set_now(now);
+                let report = sweep(&m, &accounts, true, now).await;
+                assert!(m.get(&document).await.unwrap().is_some(), "{report}");
+                assert_eq!(report.doubtful, 1, "{report}");
+                let line = format!("account {U}: live, 1 deletion requests withdrawn");
+                assert_eq!(has(&report, &line), withdrawn, "{report}");
+            }
+            // Superseded as of now, like any envelope nothing names.
+            let r: EnvelopeRequest = record(&m, &envelope_key(&hash)).await;
+            assert_eq!((r.superseded_at, r.account_deleted), (NOW + 86_400, false));
+        }
+
+        /// Only the deleted account's returned envelope is asked for again.
+        #[tokio::test]
+        async fn another_accounts_returned_envelope_stays() {
+            let m = bucket();
+            let ours = returned_envelope(&m, U, b"ours");
+            let theirs = returned_envelope(&m, U2, b"theirs");
+            let report = sweep(&m, &deleted(), true, NOW).await;
+            let document = |hash: &str| format!("catalog-documents/{hash}");
+            assert!(gone(&m, &document(&ours)).await, "{report}");
+            assert!(
+                m.get(&document(&theirs)).await.unwrap().is_some(),
+                "{report}"
+            );
+            let r: EnvelopeRequest = record(&m, &envelope_key(&theirs)).await;
+            assert_eq!(r.state, State::Deleted, "{report}");
+        }
+
+        /// A marked request erases no recording another account owns.
+        #[tokio::test]
+        async fn a_marked_request_needs_the_owner_record() {
+            let m = bucket();
+            let hash = h("b1");
+            recording(&m, &hash, U2);
+            asked_by_the_check(&m, std::slice::from_ref(&hash), "pending");
+            let report = sweep(&m, &deleted(), true, NOW).await;
+            for key in recording_keys(&hash) {
+                assert!(m.get(&key).await.unwrap().is_some(), "{key}: {report}");
             }
         }
 
@@ -5962,7 +6079,7 @@ mod tests {
             let m = bucket();
             let ours = ours();
             stored(&m, U, refs(&ours));
-            let accounts = deleted().deleted_once(U);
+            let accounts = live().first(U, &[Account::Deleted(AT)]);
             let report = sweep(&m, &accounts, true, NOW).await;
             assert_eq!(report.deleted, 0, "{report}");
             for hash in &ours {

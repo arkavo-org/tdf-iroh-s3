@@ -10,6 +10,7 @@
 //! files and is reported, the second stops the run.
 
 use std::collections::BTreeSet;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -22,7 +23,8 @@ use super::due::envelope_owner;
 use super::operator::deletes;
 use super::snapshot::{self, Requests, Snapshot};
 use super::{
-    OperatorRequest, Scope, State, SubjectRequest, TRANSITIONS, operator_key, subject_key,
+    OperatorRequest, Scope, State, SubjectRequest, TRANSITIONS, envelope_key, operator_key,
+    subject_key,
 };
 use crate::catalog_scan::POINTERS;
 use crate::moderation::{canonical_subject, is_canonical_subject};
@@ -141,6 +143,9 @@ pub struct Reader<'a, O> {
     /// The accounts the first read found deleted: all that later reads look
     /// up again. One deleted meanwhile is the next run's.
     deleted: BTreeSet<String>,
+    /// Those of them that read otherwise since, once: not deleted for the
+    /// rest of the run, whatever they read next.
+    doubted: Mutex<BTreeSet<String>>,
 }
 
 impl<'a, O: ObjectStore> Reader<'a, O> {
@@ -149,7 +154,13 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
             store,
             accounts,
             deleted: BTreeSet::new(),
+            doubted: Mutex::default(),
         }
+    }
+
+    /// The accounts that read deleted first and otherwise later.
+    pub fn doubted(&self) -> BTreeSet<String> {
+        self.doubted.lock().expect("no panic holds it").clone()
     }
 
     /// The run's first read, and what the table says of each account with
@@ -178,14 +189,17 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
         Ok((snapshot, found))
     }
 
-    /// Read everything again, and look up again each account the first
-    /// read found deleted.
+    /// Read everything again, and look up again each account every read so
+    /// far found deleted.
     pub async fn again(&self) -> anyhow::Result<Snapshot> {
         let mut snapshot = snapshot::read(self.store).await?;
         if let Some(accounts) = self.accounts {
-            for sub in &self.deleted {
+            for sub in self.deleted.difference(&self.doubted()) {
                 if let Account::Deleted(_) = accounts.account(sub).await? {
                     snapshot.moderation.deleted.insert(sub.clone());
+                } else {
+                    let mut doubted = self.doubted.lock().expect("no panic holds it");
+                    doubted.insert(sub.clone());
                 }
             }
         }
@@ -241,7 +255,8 @@ fn holders(snapshot: &Snapshot) -> BTreeSet<String> {
 /// `account_deleted`: only an account that reads deleted has them due. A
 /// tombstone is asked for again: what is stored now came after it. Its
 /// envelopes need no new request: the sweep observes them once their
-/// pointer is going. How many recordings.
+/// pointer is going; one that came back after its deletion has its
+/// tombstone set pending again. How many recordings.
 pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64) -> usize {
     let catalogs = &snapshot.catalogs;
     let mut hashes: BTreeSet<&String> = snapshot
@@ -293,6 +308,7 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
         let ours = envelope_owner(r, catalogs) == Some(sub);
         if ours && r.state == State::Deleted && snapshot.envelope_objects.contains(&r.hash) {
             (r.state, r.deleted_at) = (State::Pending, None);
+            (r.owner, r.account_deleted) = (Some(sub.to_string()), true);
         }
     }
     hashes.len()
@@ -300,7 +316,8 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
 
 /// Take back, from `requests`, what [`request`] asked for in an earlier run
 /// for `sub`, which reads live now: its pending requests marked
-/// `account_deleted`. An operator's stay. The keys of their records.
+/// `account_deleted`. An operator's stay. An envelope without one is
+/// observed anew, its grace starting now. The keys of their records.
 ///
 /// Identity never undoes a deletion, so this is the trace of a run that read
 /// the wrong table.
@@ -318,6 +335,14 @@ pub fn withdraw(requests: &mut Requests, sub: &str) -> Vec<String> {
         requests.subjects.remove(sub);
         keys.push(subject_key(sub));
     }
+    requests.envelopes.retain(|hash, r| {
+        let ours =
+            r.owner.as_deref() == Some(sub) && r.account_deleted && r.state == State::Pending;
+        if ours {
+            keys.push(envelope_key(hash));
+        }
+        !ours
+    });
     keys
 }
 
@@ -325,7 +350,6 @@ pub fn withdraw(requests: &mut Requests, sub: &str) -> Vec<String> {
 pub(crate) mod test_support {
     use super::*;
     use std::collections::HashMap;
-    use std::sync::Mutex;
 
     /// An account table in memory. An account not in it has no record.
     #[derive(Default)]
@@ -333,8 +357,8 @@ pub(crate) mod test_support {
         rows: Mutex<HashMap<String, Account>>,
         /// Once this many lookups were answered, every other one fails.
         fail_after: Option<usize>,
-        /// An account whose first lookup alone reads deleted.
-        flickers: Option<String>,
+        /// What an account's first lookups say, before its row does.
+        first: Mutex<HashMap<String, Vec<Account>>>,
         asked: Mutex<Vec<String>>,
     }
 
@@ -352,8 +376,10 @@ pub(crate) mod test_support {
             self
         }
 
-        pub fn deleted_once(mut self, sub: &str) -> Self {
-            self.flickers = Some(sub.to_string());
+        /// `sub`'s first lookups say `answers`, in order; later ones, its row.
+        pub fn first(self, sub: &str, answers: &[Account]) -> Self {
+            let answers = answers.iter().rev().copied().collect();
+            self.first.lock().unwrap().insert(sub.to_string(), answers);
             self
         }
 
@@ -371,10 +397,10 @@ pub(crate) mod test_support {
                     self.fail_after.is_none_or(|n| asked.len() < n),
                     "the account table is down"
                 );
-                let again = asked.iter().any(|a| a == sub);
                 asked.push(sub.to_string());
-                if self.flickers.as_deref() == Some(sub) && again {
-                    return Ok(Account::Live);
+                let mut first = self.first.lock().unwrap();
+                if let Some(answer) = first.get_mut(sub).and_then(Vec::pop) {
+                    return Ok(answer);
                 }
                 let rows = self.rows.lock().unwrap();
                 Ok(rows.get(sub).copied().unwrap_or(Account::NoRecord))
