@@ -262,7 +262,7 @@ Also in the contract: pointer `/2` and `indexHash` with the vectors; ownership (
 
 ## Known gaps (accepted)
 
-- After account deletion through Creator, the pointer and the empty envelope stay.
+- After account deletion through Creator, the current pointer and the empty envelope stay. *(Updated 2026-12-24: the sweep deletes the pointer's earlier versions once the catalog has been empty for 7 days.)*
 - A creator whose catalog reads 404 (pre-envelope pointer, blocked envelope, catalog block, `hideCatalog`) gets no requests from an empty-catalog publish; Creator skips it on 404. Operator path on request.
 - An account deleted without emptying its catalog keeps owning its recordings, so a new account can't push the same files until an operator runs `release-owner` or `request-deletion`.
 - ~~A catalog-blocked creator who isn't suspended gets 412 on `If-None-Match: *` (`PUT` preconditions ignore the owner's hide). Pre-existing, separate fix.~~ *Superseded (2026-11-14): `PUT`'s preconditions now see what `GET` serves, the owner's hide included, so such a creator publishes with `If-None-Match: *` after `GET`'s 404. The catalog stays hidden, and the publish drops nothing (3.1).*
