@@ -5812,6 +5812,39 @@ mod tests {
             assert!(m.get(&pointer_of(U)).await.unwrap().is_some(), "{report}");
         }
 
+        /// Nor does it hide what a live account's catalog lists: a recording
+        /// published again counts as listed.
+        #[tokio::test]
+        async fn a_live_accounts_listing_counts_despite_the_checks_tombstone() {
+            let m = bucket();
+            let hash = h("a1");
+            m.set_now(NOW - 2 * VERIFY_AFTER);
+            asked_by_the_check(&m, std::slice::from_ref(&hash), "deleted");
+            recording(&m, &hash, U);
+            publish_2(&m, U, 1, b"doc", &[&hash]);
+            block_and_suspend(&m, U);
+            m.set_now(NOW);
+            let live = FakeAccounts::new(&[(U, Account::Live)]);
+            let report = sweep(&m, &live, true, NOW).await;
+            let line = format!("listed again recording {hash}");
+            assert!(has(&report, &line), "{report}");
+        }
+
+        /// Nor is it held for envelopes it can't release.
+        #[tokio::test]
+        async fn the_checks_tombstone_of_a_live_account_is_forgotten() {
+            let m = bucket();
+            m.set_now(NOW - 2 * VERIFY_AFTER);
+            asked_by_the_check(&m, &[], "deleted");
+            let e = envelope(&m, U, b"doc");
+            envelope_request(&m, &e, U, NOW);
+            block_and_suspend(&m, U);
+            m.set_now(NOW);
+            let live = FakeAccounts::new(&[(U, Account::Live)]);
+            let report = sweep(&m, &live, true, NOW).await;
+            assert!(gone(&m, &subject_key(U)).await, "{report}");
+        }
+
         /// A deleted account's blocked envelope stays while the block stands,
         /// and its recording while another creator's catalog lists it.
         #[tokio::test]

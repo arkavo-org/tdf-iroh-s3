@@ -681,6 +681,36 @@ mod tests {
         assert!(view(&s.catalogs, &r, &s.moderation).s.is_empty());
     }
 
+    /// The account check's subject request, of an account that doesn't read
+    /// deleted, releases nothing though its catalog block and suspension
+    /// stand: its catalog still lists, and its hidden envelopes stay.
+    #[test]
+    fn the_account_checks_request_releases_nothing_of_a_live_account() {
+        for state in [State::Pending, State::Deleted] {
+            let mut s = Snapshot::default();
+            let mut r = Requests::default();
+            point(&mut s, U, &h("ca"), &[&h("a1")]);
+            block_and_suspend(&mut s, U);
+            envelope(&mut r, &h("cb"), Some(U), NOW - 2 * GRACE);
+            s.envelope_objects.insert(h("cb"));
+            subject(&mut r, U);
+            let request = r.subjects.get_mut(U).unwrap();
+            (request.state, request.account_deleted) = (state, true);
+
+            let v = view(&s.catalogs, &r, &s.moderation);
+            assert_eq!((v.s.len(), v.l), (0, set([h("a1")])));
+            let decision = decide(&s, &r);
+            assert_eq!(decision.due, []);
+            let envelope = kept(format!("envelope {}", h("cb")), OWNER_HIDDEN);
+            assert!(decision.kept.contains(&envelope), "{decision:?}");
+
+            // Once it reads deleted, both go.
+            s.moderation.deleted.insert(U.to_string());
+            let due = decide(&s, &r).due;
+            assert!(due.contains(&Item::Envelope(h("cb"))), "{due:?}");
+        }
+    }
+
     #[test]
     fn l_counts_hidden_catalogs() {
         let mut s = Snapshot::default();
