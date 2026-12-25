@@ -6180,6 +6180,87 @@ mod tests {
             }
         }
 
+        /// Every deleted account goes in the run, not just the first.
+        #[tokio::test]
+        async fn two_deleted_accounts_go_in_one_run() {
+            let m = bucket();
+            let (ours, theirs) = (ours(), theirs());
+            stored(&m, U, refs(&ours));
+            stored(&m, U2, refs(&theirs));
+            let both = [U, U2].map(|sub| (sub, Account::Deleted(AT)));
+            let report = sweep(&m, &FakeAccounts::new(&both), true, NOW).await;
+            assert_eq!(left(&m, U, refs(&ours)).await, BTreeSet::new(), "{report}");
+            assert_eq!(
+                left(&m, U2, refs(&theirs)).await,
+                BTreeSet::new(),
+                "{report}"
+            );
+        }
+
+        /// An operator's requests that nothing would carry out any more, the
+        /// block and suspension they needed being lifted, don't stand in the
+        /// way of a deleted account's.
+        #[tokio::test]
+        async fn an_operators_dead_requests_hold_back_nothing() {
+            for scope in ["hash", "subject"] {
+                let m = bucket();
+                let ours = ours();
+                stored(&m, U, refs(&ours));
+                put(
+                    &m,
+                    &operator_key(U, &ours[0]),
+                    json!({"hash": ours[0], "subject": U, "requestedAt": 1, "reason": "r",
+                           "scope": scope, "state": "pending"}),
+                );
+                subject_request(&m, U);
+                let report = sweep(&m, &deleted(), true, NOW).await;
+                let left = left(&m, U, refs(&ours)).await;
+                assert_eq!(left, BTreeSet::new(), "{scope}: {report}");
+            }
+        }
+
+        /// An upload that ended after its recording was erased goes again,
+        /// though it left no owner record to ask by.
+        #[tokio::test]
+        async fn an_upload_in_flight_at_the_erasure_goes_too() {
+            for delete in [false, true] {
+                let m = bucket();
+                let hash = h("a1");
+                m.set_now(NOW - 2 * VERIFY_AFTER);
+                asked_by_the_check(&m, std::slice::from_ref(&hash), "deleted");
+                let blob = format!("blobs/{hash}");
+                m.insert(&blob, "late");
+                m.set_now(NOW);
+                let report = sweep(&m, &deleted(), delete, NOW).await;
+                let line = if delete {
+                    "recreated"
+                } else {
+                    "would delete again"
+                };
+                assert!(
+                    has(&report, &format!("{line} recording {hash}")),
+                    "{report}"
+                );
+                assert_eq!(gone(&m, &blob).await, delete, "{report}");
+            }
+        }
+
+        /// An operator's erase takes the pointers there are; versions a
+        /// delete marker hides go only for a deleted account.
+        #[tokio::test]
+        async fn an_operators_erase_leaves_a_hidden_pointers_versions() {
+            let m = bucket();
+            publish_2(&m, U, 1, b"doc", &[]);
+            let hidden = pointer_of(&arkavo(U));
+            m.insert(&hidden, "{}");
+            m.delete_current(&hidden);
+            block_and_suspend(&m, U);
+            subject_request(&m, U);
+            let report = super::super::sweep(&m, None, true, NOW).await.unwrap();
+            assert!(gone(&m, &pointer_of(U)).await, "{report}");
+            assert!(!gone(&m, &hidden).await, "{report}");
+        }
+
         /// A recording another account owns isn't the deleted account's to
         /// erase, even when its catalog lists it.
         #[tokio::test]
@@ -6193,6 +6274,7 @@ mod tests {
             for key in recording_keys(&hash) {
                 assert!(m.get(&key).await.unwrap().is_some(), "{key}");
             }
+            assert!(gone(&m, &operator_key(U, &hash)).await, "nor asked for");
         }
 
         /// A failed delete is reported, and the next run finishes it.
