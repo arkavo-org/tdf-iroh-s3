@@ -22,8 +22,11 @@ use tracing::warn;
 use crate::auth::{CwtVerifier, DEVICECHECK_AUD, VerifiedClaims, subject_id_bind};
 use crate::authz::{ChainEntity, EntityKind};
 
-/// 1 person + D devices + E environment (E is 0 or 1).
-pub const MAX_CHAIN_ENTITIES: usize = 8;
+/// `X-Entity-Token` headers a request may carry. A chain is then at most 4
+/// entities: the person, two devices and the environment. Identity mints
+/// tokens of up to 65,536 characters, so three of them fit the header limit
+/// (`tls::MAX_HEADER_LIST_BYTES`) and arks's 256 KiB decision body.
+pub const MAX_DEVICES: usize = 2;
 
 /// The `X-Entity-Token` values, in header order.
 pub fn entity_tokens(headers: &HeaderMap) -> Vec<&str> {
@@ -34,11 +37,10 @@ pub fn entity_tokens(headers: &HeaderMap) -> Vec<&str> {
         .collect()
 }
 
-/// Refuse a chain longer than [`MAX_CHAIN_ENTITIES`] before anything is
-/// verified.
-pub fn check_length(devices: usize, environment: bool) -> Result<(), (StatusCode, &'static str)> {
-    if 1 + devices + usize::from(environment) > MAX_CHAIN_ENTITIES {
-        return Err((StatusCode::BAD_REQUEST, "too many entities"));
+/// Refuse more than [`MAX_DEVICES`] device tokens before any is verified.
+pub fn check_devices(devices: usize) -> Result<(), (StatusCode, &'static str)> {
+    if devices > MAX_DEVICES {
+        return Err((StatusCode::BAD_REQUEST, "at most 2 device tokens"));
     }
     Ok(())
 }
@@ -138,7 +140,7 @@ pub async fn verified_devices(
 
 /// The chain for a person this node verified from `pe_token`: the person,
 /// each `X-Entity-Token` device bound to them, then the environment, if
-/// this node asserts one. A chain over [`MAX_CHAIN_ENTITIES`] is 400; a
+/// this node asserts one. More than [`MAX_DEVICES`] is 400; a
 /// device that fails is 401 ([`verified_devices`]).
 pub async fn person_chain(
     verifier: &CwtVerifier,
@@ -149,7 +151,7 @@ pub async fn person_chain(
     now: i64,
 ) -> Result<Vec<ChainEntity>, (StatusCode, &'static str)> {
     let npe_tokens = entity_tokens(headers);
-    check_length(npe_tokens.len(), environment.is_some())?;
+    check_devices(npe_tokens.len())?;
     let mut chain = vec![subject_entity(pe, Some(pe_token))];
     chain.extend(verified_devices(verifier, &npe_tokens, &pe.sub, now).await?);
     if let Some(env) = environment {

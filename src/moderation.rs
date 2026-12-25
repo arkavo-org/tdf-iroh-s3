@@ -1069,7 +1069,7 @@ impl PublishPolicy {
     ) -> Result<Vec<ChainEntity>, (StatusCode, &'static str)> {
         let devices = entity_chain::entity_tokens(headers);
         let environment = self.decider.environment();
-        entity_chain::check_length(devices.len(), environment.is_some())?;
+        entity_chain::check_devices(devices.len())?;
         let mut chain = vec![entity_chain::subject_entity(claims, Some(token))];
         chain.extend(
             entity_chain::verified_devices(verifier, &devices, &claims.sub, now_secs()).await?,
@@ -3482,6 +3482,32 @@ mod tests {
         assert!(!m.catalog_hidden("u1"));
         m.suspend_for_test("u2", true);
         assert!(m.catalog_hidden("arkavo:u2"));
+    }
+
+    /// Over two device tokens is refused before any is verified; two get as
+    /// far as verification.
+    #[tokio::test]
+    async fn a_third_device_token_is_refused_by_name() {
+        let (h, pdp) = deciding(PublishDecisions::Pdp);
+        let tok = creator("arkavo:u1");
+        for (devices, status, error) in [
+            (2, StatusCode::UNAUTHORIZED, "invalid entity token"),
+            (3, StatusCode::BAD_REQUEST, "at most 2 device tokens"),
+        ] {
+            let sk = key();
+            let got = call_with(
+                &h.app,
+                "POST",
+                "/publish/sessions",
+                &tok,
+                &vec![("x-entity-token", "not-a-cwt"); devices],
+                signed(&sk, &tok),
+            )
+            .await;
+            assert_eq!(got.0, status, "{devices} device tokens");
+            assert_eq!(got.1["error"], error);
+        }
+        assert_eq!(pdp.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
