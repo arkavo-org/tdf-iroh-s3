@@ -350,10 +350,11 @@ fn operator_kept(
 }
 
 /// `envelopes/<hash>`: due once `GRACE` has passed since it was
-/// superseded, while it is not current and not blocked, unless its owner's
+/// superseded (at once when its owner's account is deleted), while it is not current and not blocked, unless its owner's
 /// catalog is hidden (an operator asking for everything the owner
 /// published lifts that, while the owner's catalog block and suspension
-/// stand) or its owner is unknown.
+/// stand, and so does the owner's account being deleted) or its owner is
+/// unknown.
 fn envelope_kept(
     snapshot: &Snapshot,
     requests: &Requests,
@@ -362,7 +363,9 @@ fn envelope_kept(
     r: &EnvelopeRequest,
     now: i64,
 ) -> Option<&'static str> {
-    if r.superseded_at.saturating_add(GRACE) > now {
+    let owner = envelope_owner(r, &snapshot.catalogs);
+    let account_deleted = owner.is_some_and(|o| snapshot.moderation.deleted.contains(o));
+    if !account_deleted && r.superseded_at.saturating_add(GRACE) > now {
         return Some(WITHIN_GRACE);
     }
     if view.c.contains(hash) {
@@ -371,8 +374,9 @@ fn envelope_kept(
     if snapshot.moderation.blocked.contains(hash) {
         return Some(BLOCKED);
     }
-    match envelope_owner(r, &snapshot.catalogs) {
-        Some(owner) => (snapshot.moderation.hidden.contains(owner)
+    match owner {
+        Some(owner) => (!account_deleted
+            && snapshot.moderation.hidden.contains(owner)
             && !everything_requested(requests, &snapshot.moderation, owner))
         .then_some(OWNER_HIDDEN),
         None if snapshot.envelope_objects.contains(hash) => Some(UNKNOWN_OWNER),
@@ -411,7 +415,9 @@ fn everything_requested(requests: &Requests, moderation: &ModerationView, subjec
 
 /// The first of `request-deletion --all`'s preconditions for `subject`
 /// (canonical) that no longer stands, as the reason its requests are kept:
-/// its catalog block, then its suspension. `None` while both stand. A
+/// its catalog block, then its suspension. `None` while both stand, or
+/// once identity deleted the account (`accounts`), which stands for both:
+/// it is final, and the account can get no new token. A
 /// catalog block hides the catalog but doesn't stop publishing; a
 /// suspension does, so no fresh pointer can appear while the sweep deletes
 /// the account. Every rule that acts on `--all`'s requests re-checks both
@@ -419,7 +425,9 @@ fn everything_requested(requests: &Requests, moderation: &ModerationView, subjec
 /// the release of a hidden owner's envelopes, and (in the sweep) a deleted
 /// subject's late pointers and the hold on its tombstone.
 pub(super) fn all_lifted(moderation: &ModerationView, subject: &str) -> Option<&'static str> {
-    if !moderation.catalog_blocked.contains(subject) {
+    if moderation.deleted.contains(subject) {
+        None
+    } else if !moderation.catalog_blocked.contains(subject) {
         Some(CATALOG_BLOCK_LIFTED)
     } else if !moderation.suspended.contains(subject) {
         Some(SUSPENSION_LIFTED)

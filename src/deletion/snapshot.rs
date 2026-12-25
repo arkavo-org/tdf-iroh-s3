@@ -74,6 +74,9 @@ pub struct ModerationView {
     pub hidden: HashSet<String>,
     /// Canonical subjects with an active suspension, `hideCatalog` or not.
     pub suspended: HashSet<String>,
+    /// Canonical subjects whose account identity deleted. [`read`] leaves it
+    /// empty: `accounts::Reader` fills it.
+    pub deleted: HashSet<String>,
 }
 
 /// Read everything the sweep decides on, strictly (see the module doc).

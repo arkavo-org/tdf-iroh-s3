@@ -233,6 +233,31 @@ A dropped recording falls due 7 days after the publish that dropped it, and a su
 
 **The 30-day promise depends on running `sweep-deletions --delete` at least weekly.** Nothing runs it automatically.
 
+### Deleted accounts
+
+When a person deletes their account, identity tells nobody. `sweep-deletions` asks instead: with `[deletion] accounts_table` set, a run looks up every account that has anything stored (a pointer, transition, index record, owner record or deletion request) in identity's DynamoDB account table, in the `[s3]` region.
+
+```toml
+[deletion]
+accounts_table = "credentials"   # unset or empty: the check is off
+```
+
+It reads one row at a time, by the account's id (`GetItem`, key `user_id`), and only `user_id` and `deleted_at`:
+
+| The table says | The run |
+|---|---|
+| `deleted_at` is there | erases the account's files, in this run |
+| a row without `deleted_at` | changes nothing: the account is live |
+| no row | keeps everything and reports `kept account <sub>: no account record` |
+| anything else (an error, access denied, a malformed row) | aborts before it writes anything |
+
+- **What goes, with no 7 days:** the account's pointers in every version, its publish history, its catalog envelopes (the last, empty one too), and every recording whose owner record names it, with that record. The run writes the requests `request-deletion --all` writes, with the reason `account deleted`, and needs no catalog block or suspension.
+- **Looked up again** just before each item goes. A failed lookup there aborts the run at that item.
+- **What stays:** a blocked recording or envelope while its block stands (a later run deletes it once the block is lifted), and every suspension, block, catalog block and audit record.
+- **Until the next run** the catalog stays readable to those entitled to it: nothing hides it at the deletion itself. Run the sweep daily.
+- **What lands afterwards,** from a token issued before the deletion, goes in the next run.
+- **The report** starts with a line per deleted account that still has something stored, before any item: `account <sub>: deleted (deletedAt <unix seconds>), <n> recordings`, `<n>` counting blocked ones too. Its items follow with everyone's (`deleted subject <sub>`, `deleted recording <hash>`, `deleted envelope <hash>`; `would delete` in a dry run).
+
 ### Commands
 
 Each command needs the node's config (`--config`, for the bucket and prefix) and operator credentials ([IAM for deletion](#iam-for-deletion)). Subjects compare in canonical form: `arkavo:<uuid>` and `<uuid>` are one account, and request keys carry `<uuid>`.
@@ -287,7 +312,7 @@ The requests live under `deletion-requests/`, written only by the sweep and `req
 | `operator/<sub>/<hash>`, scope `hash` | `{"hash","subject","requestedAt","reason","scope","state","deletedAt"?}` | while the hash's block stands: at once, listed or not, whoever owns it |
 | `operator/<sub>/<hash>`, scope `subject` | as above | while `<sub>`'s catalog block and suspension stand, the hash isn't listed or blocked, and its owner record names `<sub>` |
 | `subjects/<sub>` | `{"subject","requestedAt","reason","state","deletedAt"?}` | while `<sub>`'s catalog block and suspension stand |
-| `envelopes/<hash>`: superseded | `{"hash","owner"?,"supersededAt","source","state","deletedAt"?}` | 7 days after it was superseded, while no pointer names it (other than an account's being deleted), it isn't blocked, and its owner's catalog isn't hidden (catalog block or `hideCatalog`), unless an operator asked for everything that owner published (`subjects/<owner>`, pending or deleted) and the owner's catalog block and suspension still stand |
+| `envelopes/<hash>`: superseded | `{"hash","owner"?,"supersededAt","source","state","deletedAt"?}` | 7 days after it was superseded, while no pointer names it (other than an account's being deleted), it isn't blocked, and its owner's catalog isn't hidden (catalog block or `hideCatalog`), unless an operator asked for everything that owner published (`subjects/<owner>`, pending or deleted) and the owner's catalog block and suspension still stand; at once, hidden or not, when the owner's account is [deleted](#deleted-accounts) |
 
 `state` is `pending` or `deleted`; `source` is `transition` or `observed`. A recording whose owner record names another account, or that has none, is kept for manual handling, and so is an envelope whose owner is unknown. A recording with no owner record and nothing left but outboard versions older than `GRACE` is closed instead (step 4).
 
@@ -301,6 +326,7 @@ Then the request is marked `deleted`. Suspension, block, catalog-block and audit
 
 **Output,** on stdout:
 
+- one line per account identity deleted (`account <sub>: deleted (deletedAt <unix seconds>), <n> recordings`, not counted) or has no record of (`kept account <sub>: no account record`);
 - one line per transition that lost its publish: `deleted transition <sub>/<name>: lost its publish` (`would delete` in a dry run), not counted;
 - one line per due item, in the order taken: `deleted <item>` (`would delete` in a dry run), `kept <item>: <why>`, `pushed again <item>` (a recording pushed again after its drop, whose grace restarts from the push; in a dry run too, writing nothing; counted as kept), `deferred <item>: catalog changed`, `failed <item>: <error>`; then `closed recording <hash>` (`would close` in a dry run), counted as closed, or `failed recording <hash>: <error>`, for each recording whose stale requests were closed: the `kept` line of each request it closed, also before a failure, is left out;
 - one per emptied catalog with old pointer versions to delete: `deleted <n> old versions of pointer <sub>` (`would delete`), or `kept`, `deferred` or `failed old versions of pointer <sub>: <why>`;
@@ -370,10 +396,10 @@ A creator whose entitlement lapsed, who is suspended, or whom the decision servi
 
 ### Known gaps
 
-- After an account is deleted through Creator, its pointer and empty envelope stay: nothing tells the node.
+- With `[deletion] accounts_table` unset, a deleted account's pointer and empty envelope stay ([Deleted accounts](#deleted-accounts)).
 - An empty-catalog publish requests nothing for a creator whose catalog reads 404 (a pointer from before envelopes, a blocked envelope, a catalog block, `hideCatalog`), and Creator skips it on a 404. On request, follow [Creators who can't publish](#creators-who-cant-publish).
 - A creator whose catalog `GET` hides, by a catalog block or a block on their current envelope, can publish only from a device whose highest `seq` is above the stored pointer's, until the block is lifted. `GET` answers 404, so Creator signs from the highest `seq` the device has used, 1 on a device that never published. Any other device (a new one, or one that didn't make the latest publish) gets 409 `seq must be greater than <n>`, the stored pointer's, and Creator gives up after one retry. Accepted: a block is an operator's hold. A `hideCatalog` suspension, which hides `GET` too, can't hit this gap: a suspended subject can't publish at all while the node gates publishing (`[publishing] required = true`); with it off, a suspension refuses nothing.
-- An account deleted without emptying its catalog keeps owning its recordings, so a new account can't push the same files until an operator runs `release-owner` or `request-deletion`.
+- An account deleted without emptying its catalog keeps owning its recordings until the next sweep erases them ([Deleted accounts](#deleted-accounts)); with the check off, or for a blocked recording, a new account can't push the same files until an operator runs `release-owner` or `request-deletion`.
 - Drops before this shipped are not requests: recordings hidden then stay stored, also after their creator deletes their account. On request, use `request-deletion`.
 - A creator who hides from a Mac without the recording's archive can undo the Hide only within the 7 days: afterwards re-listing needs a push.
 - A publish that lists a hash again between an item's re-check and its delete leaves a listed recording that answers as gone. The sweep reports it: `deleted recording <hash> is listed again`.
@@ -390,6 +416,7 @@ A creator whose entitlement lapsed, who is suspended, or whom the decision servi
 
 - **The instance role** needs `s3:PutObject` and `s3:GetObject` on `<prefix>catalog-transitions/*`: without `s3:PutObject` every publish answers 502 `storage unavailable`, and without `s3:GetObject` so does every resend of a publish whose transition is already stored. Its conditional creates on `moderation/publishers/*` are under [IAM](#iam).
 - **Operators** running any of the four commands need `s3:ListBucket`, `s3:ListBucketVersions`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObjectVersion` on the bucket, under the prefix. They delete only with a `VersionId` (every version, delete markers included), so `s3:DeleteObject` isn't needed.
+- **Whoever runs `sweep-deletions` with `[deletion] accounts_table`** needs `dynamodb:GetItem` on that table and nothing else on it. Limit it to what the command reads (`dynamodb:Attributes` = `user_id`, `deleted_at`; `dynamodb:Select` = `SPECIFIC_ATTRIBUTES`): the rest of a row is the person's.
 
 ### The lifecycle rule
 

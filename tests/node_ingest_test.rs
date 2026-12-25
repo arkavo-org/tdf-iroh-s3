@@ -18,7 +18,8 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tdf_iroh_s3::config::{
-    CatalogConfig, Config, HttpConfig, IrohConfig, PublishingConfig, S3Config, ValidationConfig,
+    CatalogConfig, Config, DeletionConfig, HttpConfig, IrohConfig, PublishingConfig, S3Config,
+    ValidationConfig,
 };
 use tdf_iroh_s3::moderation::{Moderation, PublishGate};
 use tdf_iroh_s3::node::TdfIrohNode;
@@ -48,6 +49,7 @@ fn test_config(data_dir: &str) -> Config {
         http: HttpConfig::default(),
         catalog: CatalogConfig::default(),
         publishing: PublishingConfig::default(),
+        deletion: DeletionConfig::default(),
     }
 }
 

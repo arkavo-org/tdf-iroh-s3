@@ -16,6 +16,18 @@ pub struct Config {
     pub catalog: CatalogConfig,
     #[serde(default)]
     pub publishing: PublishingConfig,
+    #[serde(default)]
+    pub deletion: DeletionConfig,
+}
+
+/// What `sweep-deletions` reads besides the bucket. The node ignores it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeletionConfig {
+    /// Identity's DynamoDB account table, in the `[s3]` region: an account
+    /// it says is deleted has its files erased. Empty turns the check off.
+    #[serde(default)]
+    pub accounts_table: String,
 }
 
 /// Creator publishing gate and moderation (tdf-iroh-s3#17). On by default:
@@ -441,5 +453,23 @@ impl Config {
         let contents = std::fs::read_to_string(path)?;
         let config: Config = toml::from_str(&contents)?;
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S3: &str = "[s3]\nbucket = \"b\"\nregion = \"us-east-1\"\n";
+
+    /// The check for deleted accounts is off unless a table is named, and a
+    /// misspelled key is refused rather than leaving it off unnoticed.
+    #[test]
+    fn the_accounts_table_is_named_or_the_check_is_off() {
+        let parse = |rest: &str| toml::from_str::<Config>(&format!("{S3}{rest}"));
+        assert_eq!(parse("").unwrap().deletion.accounts_table, "");
+        let named = parse("[deletion]\naccounts_table = \"t\"\n").unwrap();
+        assert_eq!(named.deletion.accounts_table, "t");
+        assert!(parse("[deletion]\naccount_table = \"t\"\n").is_err());
     }
 }

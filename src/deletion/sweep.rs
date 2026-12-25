@@ -51,6 +51,12 @@
 //! deletes again exactly the versions it listed, before its fresh read,
 //! that an in-flight write brought back.
 //!
+//! With an account table ([`accounts`]), the first read also asks identity
+//! about each account with stored files. A deleted one's go in the same
+//! run, with no grace: its pointers, transitions, recordings and envelopes,
+//! but never a blocked one while its block stands. The account is looked
+//! up again before each delete; a failed lookup aborts the run.
+//!
 //! A run that aborts part way ([`Aborted`]) still reports what it did
 //! until then.
 //!
@@ -64,9 +70,10 @@ use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use super::accounts::{self, Account, Accounts, Reader};
 use super::due::{self, Decision, Item, View};
 use super::fold::{self, Fold};
-use super::snapshot::{self, ModerationView, Requests, Snapshot};
+use super::snapshot::{ModerationView, Requests, Snapshot};
 use super::{
     DOCUMENTS, ENVELOPE_OBJECTS, EnvelopeRequest, GRACE, RecordingRequest, State, TRANSITIONS,
     VERIFY_AFTER, envelope_key, operator_key, recording_key, subject_key,
@@ -131,12 +138,19 @@ const OBSERVED: &str = "observed";
 /// and suspension stand (`due::everything_requested`).
 const ENVELOPES_PENDING: &str = "envelopes pending";
 
+/// Why an account's files are kept, whatever else holds: identity's table
+/// has no row for it, so nothing says it was deleted.
+const NO_ACCOUNT_RECORD: &str = "no account record";
+
 /// What a run did, or in a dry run would do. [`fmt::Display`] prints
 /// [`lines`](Self::lines), then `N deleted, N closed, N kept, N deferred,
 /// N failed` (`N would delete, N would close` in a dry run).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Report {
-    /// In order: `deleted transition <sub>/<name>: lost its publish`
+    /// In order, for each account with stored files: `account <sub>:
+    /// deleted (deletedAt <unix>), <n> recordings` when identity deleted it
+    /// (not counted; its items follow as any others'), or `kept account
+    /// <sub>: no account record`; then `deleted transition <sub>/<name>: lost its publish`
     /// (`would delete …` in a dry run) for each transition that lost its
     /// publish, not counted; then one line per due item, in the order the
     /// run takes them (`deleted <id>`, `would delete <id>`, `kept <id>:
@@ -195,6 +209,14 @@ impl Report {
     fn kept(&mut self, id: &str, why: &str) {
         self.lines.push(format!("kept {id}: {why}"));
         self.kept += 1;
+    }
+
+    /// An account identity deleted, which this run erases: a line before
+    /// its items', not counted.
+    fn account_deleted(&mut self, sub: &str, at: i64, recordings: usize) {
+        self.lines.push(format!(
+            "account {sub}: deleted (deletedAt {at}), {recordings} recordings"
+        ));
     }
 
     /// A due recording pushed again since the drops that had it due
@@ -304,12 +326,17 @@ pub struct Aborted {
 /// observe write fails, with what the run did until then; a failed item is
 /// reported instead, in [`Report::failures`], and so is a failed final
 /// read.
-pub async fn sweep<O: ObjectStore>(store: &O, delete: bool, now: i64) -> Result<Report, Aborted> {
+pub async fn sweep<O: ObjectStore>(
+    store: &O,
+    accounts: Option<&dyn Accounts>,
+    delete: bool,
+    now: i64,
+) -> Result<Report, Aborted> {
     let mut report = Report {
         dry_run: !delete,
         ..Report::default()
     };
-    match run(store, delete, now, &mut report).await {
+    match run(&mut Reader::new(store, accounts), delete, now, &mut report).await {
         Ok(()) => Ok(report),
         Err(error) => Err(Aborted { report, error }),
     }
@@ -317,14 +344,26 @@ pub async fn sweep<O: ObjectStore>(store: &O, delete: bool, now: i64) -> Result<
 
 /// [`sweep`], each line into `report` as it happens.
 async fn run<O: ObjectStore>(
-    store: &O,
+    reader: &mut Reader<'_, O>,
     delete: bool,
     now: i64,
     report: &mut Report,
 ) -> anyhow::Result<()> {
     // Read and decide. Nothing is written before all of this has read.
-    let snapshot = snapshot::read(store).await?;
-    let fold = fold::fold(&snapshot, now);
+    let store = reader.store;
+    let (snapshot, accounts) = reader.first().await?;
+    let reader = &*reader;
+    let mut fold = fold::fold(&snapshot, now);
+    for (sub, account) in &accounts {
+        match account {
+            Account::Live => {}
+            Account::NoRecord => report.kept(&format!("account {sub}"), NO_ACCOUNT_RECORD),
+            Account::Deleted(at) => {
+                let recordings = accounts::request(&snapshot, &mut fold.requests, sub, now);
+                report.account_deleted(sub, *at, recordings);
+            }
+        }
+    }
     let view = due::view(&snapshot.catalogs, &fold.requests, &snapshot.moderation);
     let observed = observe(store, &snapshot, &fold.requests, &view, now).await?;
     let mut requests = fold.requests.clone();
@@ -350,12 +389,12 @@ async fn run<O: ObjectStore>(
             put_json(store, &envelope_key(&r.hash), r).await?;
         }
         for item in items {
-            take(store, item, &mut baseline, now, report, &mut gone).await?;
+            take(reader, item, &mut baseline, now, report, &mut gone).await?;
         }
         for item in &decision.unowned {
-            closed.extend(close(store, item, &baseline, now, report).await?);
+            closed.extend(close(reader, item, &baseline, now, report).await?);
         }
-        old_pointers(store, None, now, report).await?;
+        old_pointers(reader, None, now, report).await?;
     } else {
         for key in &fold.lost {
             report.lost(key);
@@ -399,10 +438,10 @@ async fn run<O: ObjectStore>(
                 closed.extend(request_ids(&requests, item));
             }
         }
-        old_pointers(store, Some(&snapshot), now, report).await?;
+        old_pointers(reader, Some(&snapshot), now, report).await?;
     }
     verify_tombstones(
-        store,
+        reader,
         delete,
         (&requests, &snapshot.request_written),
         &mut baseline,
@@ -434,7 +473,7 @@ async fn run<O: ObjectStore>(
     // Spec 3.4 step 8, against what the bucket holds now. Every delete
     // is done by then: a failed read is a failure, not an abort.
     if delete {
-        match snapshot::read(store).await {
+        match reader.again().await {
             Ok(last) => {
                 let view = due::view(&last.catalogs, &last.requests, &last.moderation);
                 report
@@ -595,18 +634,19 @@ impl Pointers {
 /// for the push check only (the delete still takes the first listing): a
 /// push up to that second listing restarts the grace.
 async fn take<O: ObjectStore>(
-    store: &O,
+    reader: &Reader<'_, O>,
     item: &Item,
     baseline: &mut Pointers,
     now: i64,
     report: &mut Report,
     gone: &mut BTreeSet<String>,
 ) -> anyhow::Result<()> {
+    let store = reader.store;
     let id = item.id();
     let listed = list_candidates(store, item)
         .await
         .with_context(|| format!("re-checking {id}"))?;
-    let (item, fresh, view) = match recheck(store, item, baseline, now)
+    let (item, fresh, view) = match recheck(reader, item, baseline, now)
         .await
         .with_context(|| format!("re-checking {id}"))?
     {
@@ -716,8 +756,8 @@ async fn list_candidates<O: ObjectStore>(store: &O, item: &Item) -> anyhow::Resu
 ///
 /// Kept: a catalog that lists anything, or whose index is unknown (a `/1`
 /// pointer from before envelopes); a hidden owner's ([`OWNER_HIDDEN`]); and
-/// a subject's with a `subjects/` request, whose own delete and
-/// verification take every version.
+/// a subject's with a `subjects/` request, or a deleted account's, whose
+/// own delete and verification take every version.
 ///
 /// With `dry` (the run's first read), reports what it would delete.
 /// Otherwise it lists every pointer's versions, then reads everything
@@ -725,11 +765,12 @@ async fn list_candidates<O: ObjectStore>(store: &O, item: &Item) -> anyhow::Resu
 /// since is never touched. An empty catalog whose pointer moved since the
 /// listing is deferred. `Err` only when a read or listing fails.
 async fn old_pointers<O: ObjectStore>(
-    store: &O,
+    reader: &Reader<'_, O>,
     dry: Option<&Snapshot>,
     now: i64,
     report: &mut Report,
 ) -> anyhow::Result<()> {
+    let store = reader.store;
     let mut listed: BTreeMap<String, Vec<VersionInfo>> = BTreeMap::new();
     for v in list_versions(store, POINTERS).await? {
         listed.entry(v.key.clone()).or_default().push(v);
@@ -742,9 +783,7 @@ async fn old_pointers<O: ObjectStore>(
     let fresh = match dry {
         Some(first) => first,
         None => {
-            read = snapshot::read(store)
-                .await
-                .context("re-checking old pointers")?;
+            read = reader.again().await.context("re-checking old pointers")?;
             &read
         }
     };
@@ -756,7 +795,9 @@ async fn old_pointers<O: ObjectStore>(
             .catalogs
             .live_hashes(p)
             .is_some_and(BTreeSet::is_empty);
-        if !empty || fresh.requests.subjects.contains_key(&p.subject) {
+        let going = fresh.requests.subjects.contains_key(&p.subject)
+            || fresh.moderation.deleted.contains(&p.subject);
+        if !empty || going {
             continue;
         }
         let id = format!(
@@ -982,12 +1023,12 @@ enum Recheck {
 /// decision doesn't have it due; deferred when a pointer of its requester
 /// moved. `Err` when the read fails.
 async fn recheck<O: ObjectStore>(
-    store: &O,
+    reader: &Reader<'_, O>,
     item: &Item,
     baseline: &Pointers,
     now: i64,
 ) -> anyhow::Result<Recheck> {
-    let fresh = snapshot::read(store).await?;
+    let fresh = reader.again().await?;
     let view = due::view(&fresh.catalogs, &fresh.requests, &fresh.moderation);
     let decision = due::due(&fresh, &fresh.requests, &view, now);
     let id = item.id();
@@ -1215,12 +1256,13 @@ fn request_ids(requests: &Requests, item: &Item) -> Vec<String> {
 /// the requests it closed, also when a failed delete stops it part way
 /// (reported). `Err` when the fresh read or a listing fails.
 async fn close<O: ObjectStore>(
-    store: &O,
+    reader: &Reader<'_, O>,
     item: &Item,
     baseline: &Pointers,
     now: i64,
     report: &mut Report,
 ) -> anyhow::Result<Vec<String>> {
+    let store = reader.store;
     let id = item.id();
     let orphan_before = now.saturating_sub(GRACE);
     let listed = list_keys(store, object_keys(item))
@@ -1229,7 +1271,8 @@ async fn close<O: ObjectStore>(
     if !closable(&listed.versions, orphan_before) {
         return Ok(Vec::new());
     }
-    let fresh = snapshot::read(store)
+    let fresh = reader
+        .again()
         .await
         .with_context(|| format!("re-checking {id}"))?;
     let view = due::view(&fresh.catalogs, &fresh.requests, &fresh.moderation);
@@ -1377,16 +1420,15 @@ async fn close_requests<O: ObjectStore>(
 /// by hash. `Err` when a read fails; a failed delete is reported and the
 /// run goes on.
 async fn verify_tombstones<O: ObjectStore>(
-    store: &O,
+    reader: &Reader<'_, O>,
     delete: bool,
     unwritten: (&Requests, &BTreeMap<String, i64>),
     baseline: &mut Pointers,
     now: i64,
     report: &mut Report,
 ) -> anyhow::Result<()> {
-    let read = snapshot::read(store)
-        .await
-        .context("the verify read failed")?;
+    let store = reader.store;
+    let read = reader.again().await.context("the verify read failed")?;
     let (requests, written) = if delete {
         (&read.requests, &read.request_written)
     } else {
@@ -1433,7 +1475,7 @@ async fn verify_tombstones<O: ObjectStore>(
                 _ if objects.is_empty() => None,
                 _ => {
                     again(
-                        store, delete, group, &listed, &read, requests, baseline, now, report,
+                        reader, delete, group, &listed, &read, requests, baseline, now, report,
                     )
                     .await?;
                     continue;
@@ -1695,7 +1737,7 @@ async fn remove<O: ObjectStore>(store: &O, group: &Tombstones) -> anyhow::Result
 /// fails.
 #[allow(clippy::too_many_arguments)]
 async fn again<O: ObjectStore>(
-    store: &O,
+    reader: &Reader<'_, O>,
     delete: bool,
     group: &Tombstones,
     listed: &Listed,
@@ -1713,7 +1755,8 @@ async fn again<O: ObjectStore>(
         }
         return Ok(());
     }
-    let fresh = snapshot::read(store)
+    let fresh = reader
+        .again()
         .await
         .with_context(|| format!("re-checking {id}"))?;
     if let Err(why) = deletable_again(&fresh, &fresh.requests, group, baseline, now) {
@@ -1721,7 +1764,10 @@ async fn again<O: ObjectStore>(
         return Ok(());
     }
     // Tombstoned items' keys: no transition is among them.
-    match listed.delete(store, baseline, &mut BTreeSet::new()).await {
+    match listed
+        .delete(reader.store, baseline, &mut BTreeSet::new())
+        .await
+    {
         Ok(()) => report.recreated(&id),
         Err(e) => report.failed(&id, &e),
     }
@@ -1842,6 +1888,7 @@ mod tests {
     use super::*;
     use crate::catalog_scan::test_support::{index_record, publish_2};
     use crate::catalog_v2::test_support::{bundle, pointer_bytes};
+    use crate::deletion::snapshot;
     use crate::deletion::{
         EnvelopeRequest, GRACE, OperatorRequest, RecordingRequest, Scope, Source, State,
         SubjectRequest, Transition, TransitionBase, envelope_key, operator_key, recording_key,
@@ -1853,6 +1900,11 @@ mod tests {
     use serde::de::DeserializeOwned;
     use serde_json::json;
     use sha2::{Digest, Sha256};
+
+    /// A run with no account table: the check for deleted accounts is off.
+    async fn sweep(m: &MemObjects, delete: bool, now: i64) -> Result<Report, Aborted> {
+        super::sweep(m, None, delete, now).await
+    }
 
     const U: &str = "550e8400-e29b-41d4-a716-446655440000";
     const U2: &str = "6ba7b810-9dad-11d1-80b4-00c04fd430c8";
@@ -5597,6 +5649,429 @@ mod tests {
             );
             assert_eq!(versions(&m).await, before);
             assert!(m.deletes().is_empty());
+        }
+    }
+
+    /// Accounts identity deleted (`accounts`).
+    mod deleted_accounts {
+        use super::*;
+        use crate::deletion::accounts::Account;
+        use crate::deletion::accounts::test_support::FakeAccounts;
+
+        const AT: i64 = NOW - 60;
+
+        async fn sweep(m: &MemObjects, accounts: &FakeAccounts, delete: bool, now: i64) -> Report {
+            super::super::sweep(m, Some(accounts), delete, now)
+                .await
+                .unwrap_or_else(|a| panic!("{:#}", a.error))
+        }
+
+        fn deleted() -> FakeAccounts {
+            FakeAccounts::new(&[(U, Account::Deleted(AT)), (U2, Account::Live)])
+        }
+
+        /// Everything `sub` can have stored, all within the grace: a listed
+        /// recording, one it dropped a minute ago, one it pushed and never
+        /// published, two envelopes, two pointer versions, both publishes'
+        /// transitions and a publish in flight.
+        fn stored_by(m: &MemObjects, sub: &str, [listed, dropped, pushed]: [&str; 3], now: i64) {
+            for hash in [listed, dropped, pushed] {
+                recording(m, hash, sub);
+            }
+            let docs = [format!("{sub} 1"), format!("{sub} 2")];
+            for doc in &docs {
+                envelope(m, sub, doc.as_bytes());
+            }
+            let first = publish(
+                m,
+                sub,
+                1,
+                docs[0].as_bytes(),
+                &[listed, dropped],
+                None,
+                now - 120,
+                &[],
+                &[listed, dropped],
+            );
+            publish(
+                m,
+                sub,
+                2,
+                docs[1].as_bytes(),
+                &[listed],
+                Some(&first),
+                now - 60,
+                &[dropped],
+                &[],
+            );
+            orphan(m, sub, 9, now - 30);
+        }
+
+        /// [`stored_by`] at `NOW`.
+        fn stored(m: &MemObjects, sub: &str, hashes: [&str; 3]) {
+            stored_by(m, sub, hashes, NOW);
+        }
+
+        /// The keys that name `sub` or hold what it stored.
+        async fn left(m: &MemObjects, sub: &str, hashes: [&str; 3]) -> BTreeSet<String> {
+            let docs = [format!("{sub} 1"), format!("{sub} 2")].map(|d| catalog(d.as_bytes()));
+            versions(m)
+                .await
+                .into_iter()
+                .map(|v| v.key)
+                .filter(|key| !key.starts_with("deletion-requests/"))
+                .filter(|key| {
+                    key.contains(sub)
+                        || hashes.iter().any(|h| key.ends_with(h))
+                        || docs.iter().any(|h| key.ends_with(h.as_str()))
+                })
+                .collect()
+        }
+
+        fn ours() -> [String; 3] {
+            [h("a1"), h("a2"), h("a3")]
+        }
+
+        fn theirs() -> [String; 3] {
+            [h("b1"), h("b2"), h("b3")]
+        }
+
+        fn refs(hashes: &[String; 3]) -> [&str; 3] {
+            [&hashes[0], &hashes[1], &hashes[2]]
+        }
+
+        /// One run erases all of it, every version, with no grace; another
+        /// creator's files are untouched. Later runs verify, forget the
+        /// requests, and then have nothing to say.
+        #[tokio::test]
+        async fn a_deleted_accounts_files_go_in_one_run() {
+            let m = bucket();
+            let (ours, theirs) = (ours(), theirs());
+            stored(&m, U, refs(&ours));
+            stored(&m, U2, refs(&theirs));
+            m.insert("moderation/audit/1", format!("{U} was here"));
+            let kept = left(&m, U2, refs(&theirs)).await;
+            let accounts = deleted();
+
+            let report = sweep(&m, &accounts, true, NOW).await;
+            assert_eq!(report.failures, 0, "{report}");
+            assert!(
+                has(
+                    &report,
+                    &format!("account {U}: deleted (deletedAt {AT}), 3 recordings")
+                ),
+                "{report}"
+            );
+            assert_eq!(left(&m, U, refs(&ours)).await, BTreeSet::new(), "{report}");
+            assert!(m.get("moderation/audit/1").await.unwrap().is_some());
+            let mut now = left(&m, U2, refs(&theirs)).await;
+            // Their own two transitions fold, as in any run.
+            now.extend(kept.iter().filter(|k| k.starts_with(TRANSITIONS)).cloned());
+            assert_eq!(now, kept, "{report}");
+
+            for run in 1..=2 {
+                let later = NOW + run * 86_400;
+                m.set_now(later);
+                let report = sweep(&m, &accounts, true, later).await;
+                assert_eq!(report.failures, 0, "{report}");
+            }
+            let records: Vec<String> = versions(&m)
+                .await
+                .into_iter()
+                .map(|v| v.key)
+                .filter(|k| k.starts_with("deletion-requests/") && k.contains(U))
+                .collect();
+            assert!(records.is_empty(), "{records:?}");
+            let report = sweep(&m, &accounts, true, NOW + 3 * 86_400).await;
+            assert!(!report.to_string().contains(U), "{report}");
+        }
+
+        /// A pointer keyed `arkavo:<uuid>` is the same account: it is asked
+        /// about by its bare id, once.
+        #[tokio::test]
+        async fn the_account_is_asked_about_by_its_bare_id() {
+            let m = bucket();
+            let hash = h("a1");
+            recording(&m, &hash, &arkavo(U));
+            publish_2(&m, &arkavo(U), 1, b"doc", &[&hash]);
+            let accounts = FakeAccounts::new(&[(U, Account::Live)]);
+            sweep(&m, &accounts, false, NOW).await;
+            assert_eq!(accounts.asked(), [U]);
+        }
+
+        /// A dry run writes nothing and reports the same items.
+        #[tokio::test]
+        async fn a_dry_run_reports_what_would_go() {
+            let m = bucket();
+            let ours = ours();
+            stored(&m, U, refs(&ours));
+            let before = versions(&m).await;
+            let report = sweep(&m, &deleted(), false, NOW).await;
+            assert_eq!(versions(&m).await, before);
+            assert!(
+                has(
+                    &report,
+                    &format!("account {U}: deleted (deletedAt {AT}), 3 recordings")
+                ),
+                "{report}"
+            );
+            let mut expected = vec![format!("would delete subject {U}")];
+            expected.extend(ours.iter().map(|h| format!("would delete recording {h}")));
+            expected.extend(
+                [format!("{U} 1"), format!("{U} 2")]
+                    .iter()
+                    .map(|d| format!("would delete envelope {}", catalog(d.as_bytes()))),
+            );
+            for line in expected {
+                assert!(has(&report, &line), "{line}\n{report}");
+            }
+            assert_eq!(report.deleted, 6, "{report}");
+        }
+
+        /// An account that is live, or has no record, loses nothing the
+        /// grace still holds; only the second is reported.
+        #[tokio::test]
+        async fn a_live_or_unknown_account_keeps_its_files() {
+            for account in [Account::Live, Account::NoRecord] {
+                let m = bucket();
+                let ours = ours();
+                stored(&m, U, refs(&ours));
+                let accounts = FakeAccounts::new(&[(U, account)]);
+                let report = sweep(&m, &accounts, true, NOW).await;
+                assert_eq!(report.deleted, 0, "{account:?}: {report}");
+                assert_eq!(
+                    has(&report, &format!("kept account {U}: no account record")),
+                    account == Account::NoRecord,
+                    "{report}"
+                );
+            }
+        }
+
+        /// A failed lookup stops the run before it writes, even when an
+        /// earlier one found a deleted account.
+        #[tokio::test]
+        async fn a_failed_lookup_stops_the_run_before_it_writes() {
+            let m = bucket();
+            stored(&m, U, refs(&ours()));
+            stored(&m, U2, refs(&theirs()));
+            let before = versions(&m).await;
+            for answered in [0, 1] {
+                let accounts = deleted().failing_after(answered);
+                let Aborted { report, error } = super::super::sweep(&m, Some(&accounts), true, NOW)
+                    .await
+                    .expect_err("a run without an answer");
+                assert!(report.lines.is_empty(), "{report}");
+                assert!(format!("{error:#}").contains("is down"), "{error:#}");
+                assert_eq!(versions(&m).await, before);
+                assert!(m.deletes().is_empty());
+            }
+        }
+
+        /// Each item is looked up again just before it goes: one that no
+        /// longer reads deleted stays.
+        #[tokio::test]
+        async fn an_account_is_looked_up_again_before_each_delete() {
+            let m = bucket();
+            let ours = ours();
+            stored(&m, U, refs(&ours));
+            let accounts = deleted().deleted_once(U);
+            let report = sweep(&m, &accounts, true, NOW).await;
+            assert_eq!(report.deleted, 0, "{report}");
+            for hash in &ours {
+                for key in recording_keys(hash) {
+                    assert!(m.get(&key).await.unwrap().is_some(), "{key}");
+                }
+            }
+            assert!(m.get(&pointer_of(U)).await.unwrap().is_some());
+        }
+
+        /// A failed second lookup stops the run there: nothing went.
+        #[tokio::test]
+        async fn a_failed_second_lookup_deletes_nothing() {
+            let m = bucket();
+            stored(&m, U, refs(&ours()));
+            let accounts = deleted().failing_after(1);
+            let Aborted { error, .. } = super::super::sweep(&m, Some(&accounts), true, NOW)
+                .await
+                .expect_err("no answer");
+            assert!(format!("{error:#}").contains("is down"), "{error:#}");
+            assert!(m.get(&pointer_of(U)).await.unwrap().is_some());
+            assert!(
+                m.get(&format!("blobs/{}", h("a1")))
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+
+        /// A blocked recording stays, with its owner record, while its
+        /// block stands, and goes once the block is lifted.
+        #[tokio::test]
+        async fn a_blocked_recording_waits_for_its_block() {
+            let m = bucket();
+            let ours = ours();
+            stored(&m, U, refs(&ours));
+            let block = format!("moderation/blocks/{}", ours[0]);
+            let body = |lifted: Option<i64>| json!({"hash": ours[0], "reason": "r", "by": "op", "at": 1, "liftedAt": lifted});
+            put(&m, &block, body(None));
+            let accounts = deleted();
+            for run in 0..3 {
+                let now = NOW + run * 86_400;
+                m.set_now(now);
+                let report = sweep(&m, &accounts, true, now).await;
+                assert!(
+                    has(&report, &format!("kept operator {U}/{}: blocked", ours[0])),
+                    "{report}"
+                );
+                for key in recording_keys(&ours[0]) {
+                    assert!(m.get(&key).await.unwrap().is_some(), "{key}");
+                }
+                assert!(gone(&m, &format!("blobs/{}", ours[1])).await);
+            }
+            put(&m, &block, body(Some(NOW)));
+            let now = NOW + 4 * 86_400;
+            m.set_now(now);
+            sweep(&m, &accounts, true, now).await;
+            for key in recording_keys(&ours[0]) {
+                assert!(gone(&m, &key).await, "{key}");
+            }
+        }
+
+        /// A hidden catalog of a deleted account goes too, and the
+        /// moderation records that hid it stay.
+        #[tokio::test]
+        async fn a_suspended_deleted_account_is_erased_and_its_records_stay() {
+            let m = bucket();
+            let ours = ours();
+            stored(&m, U, refs(&ours));
+            block_and_suspend(&m, U);
+            sweep(&m, &deleted(), true, NOW).await;
+            let stays: BTreeSet<String> = [
+                format!("moderation/catalog-blocks/{U}"),
+                format!("moderation/suspensions/{U}"),
+            ]
+            .into();
+            assert_eq!(left(&m, U, refs(&ours)).await, stays);
+        }
+
+        /// A token issued before the deletion can still push and publish
+        /// for a while: the next run erases that too, however late it came.
+        #[tokio::test]
+        async fn what_lands_after_the_erasure_goes_in_the_next_run() {
+            for after in [600, 2 * VERIFY_AFTER] {
+                let m = bucket();
+                let ours = ours();
+                stored(&m, U, refs(&ours));
+                let accounts = deleted();
+                sweep(&m, &accounts, true, NOW).await;
+                m.set_now(NOW + after);
+                stored(&m, U, refs(&ours));
+                let now = NOW + 86_400;
+                m.set_now(now);
+                let report = sweep(&m, &accounts, true, now).await;
+                assert_eq!(report.failures, 0, "{report}");
+                let left = left(&m, U, refs(&ours)).await;
+                assert_eq!(left, BTreeSet::new(), "{after}: {report}");
+            }
+        }
+
+        /// A recording another account owns isn't the deleted account's to
+        /// erase, even when its catalog lists it.
+        #[tokio::test]
+        async fn another_owners_recording_stays() {
+            let m = bucket();
+            let hash = h("b1");
+            recording(&m, &hash, U2);
+            publish_2(&m, U, 1, b"doc", &[&hash]);
+            sweep(&m, &deleted(), true, NOW).await;
+            assert!(gone(&m, &pointer_of(U)).await);
+            for key in recording_keys(&hash) {
+                assert!(m.get(&key).await.unwrap().is_some(), "{key}");
+            }
+        }
+
+        /// A failed delete is reported, and the next run finishes it.
+        #[tokio::test]
+        async fn a_failed_delete_is_finished_by_the_next_run() {
+            let m = bucket();
+            let ours = ours();
+            stored(&m, U, refs(&ours));
+            m.fail_on(&pointer_of(U), Op::Delete);
+            let accounts = deleted();
+            let report = sweep(&m, &accounts, true, NOW).await;
+            assert_eq!(report.failures, 1, "{report}");
+            let now = NOW + 86_400;
+            m.set_now(now);
+            let report = sweep(&m, &accounts, true, now).await;
+            assert_eq!(report.failures, 0, "{report}");
+            assert_eq!(left(&m, U, refs(&ours)).await, BTreeSet::new(), "{report}");
+        }
+
+        /// The fixture's accounts: its table needs a row with `deleted_at`
+        /// for the first, one without it for the second, none for the third.
+        const GONE: &str = "d0000000-0000-4000-8000-000000000001";
+        const LIVE: &str = "a0000000-0000-4000-8000-000000000002";
+        const UNKNOWN: &str = "b0000000-0000-4000-8000-000000000003";
+
+        /// What the job's test stack is seeded with: [`stored_by`] for each
+        /// account, the first one's listed recording blocked, and an audit
+        /// record that must survive. No catalog block, no suspension.
+        fn fixture(now: i64) -> MemObjects {
+            let m = MemObjects::default();
+            m.set_now(now);
+            for (sub, bytes) in [
+                (GONE, ["d1", "d2", "d3"]),
+                (LIVE, ["a1", "a2", "a3"]),
+                (UNKNOWN, ["b1", "b2", "b3"]),
+            ] {
+                stored_by(&m, sub, refs(&bytes.map(h)), now);
+            }
+            put(
+                &m,
+                &format!("moderation/blocks/{}", h("d1")),
+                json!({"hash": h("d1"), "reason": "fixture", "by": "op", "at": 1, "liftedAt": null}),
+            );
+            m.insert("moderation/audit/fixture", "{}");
+            m
+        }
+
+        /// The dry run the test stack's first build must print.
+        #[tokio::test]
+        async fn the_fixtures_dry_run() {
+            let accounts =
+                FakeAccounts::new(&[(GONE, Account::Deleted(AT)), (LIVE, Account::Live)]);
+            let report = sweep(&fixture(NOW), &accounts, false, NOW).await;
+            assert!(
+                report
+                    .to_string()
+                    .ends_with("5 would delete, 0 would close, 8 kept, 0 deferred, 0 failed"),
+                "{report}"
+            );
+        }
+
+        /// Seed [`fixture`] into an empty prefix of a test bucket.
+        #[tokio::test]
+        #[ignore = "writes to the S3 bucket DELETER_FIXTURE_BUCKET names"]
+        async fn seed_deleter_fixture() {
+            let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("set {name}"));
+            let prefix = var("DELETER_FIXTURE_PREFIX");
+            assert!(prefix.len() > 1 && prefix.ends_with('/'), "a prefix, as x/");
+            let bucket = var("DELETER_FIXTURE_BUCKET");
+            assert!(bucket.ends_with("-test"), "a test bucket");
+            let s3 = crate::store::s3::S3Client::new(&bucket, &var("AWS_REGION"), &prefix)
+                .await
+                .unwrap();
+            assert!(
+                s3.list("").await.unwrap().is_empty(),
+                "{prefix} isn't empty"
+            );
+            let m = fixture(crate::moderation::now_secs());
+            let keys: BTreeSet<String> = versions(&m).await.into_iter().map(|v| v.key).collect();
+            for key in &keys {
+                let body = m.get(key).await.unwrap().unwrap();
+                s3.put(key, body).await.unwrap();
+            }
+            println!("seeded {} objects", keys.len());
         }
     }
 }

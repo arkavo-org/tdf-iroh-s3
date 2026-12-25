@@ -199,7 +199,7 @@ async fn request_one<O: ObjectStore>(
 /// Whether a request of `scope` can delete `hash` with the blocks as they
 /// stand (`due.rs`): scope `hash` only while it is blocked, scope
 /// `subject` only while it isn't.
-fn deletes(scope: Scope, hash: &str, blocked: &HashSet<String>) -> bool {
+pub(super) fn deletes(scope: Scope, hash: &str, blocked: &HashSet<String>) -> bool {
     match scope {
         Scope::Hash => blocked.contains(hash),
         Scope::Subject => !blocked.contains(hash),

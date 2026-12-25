@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog_scan::INDEXES;
 use crate::creator_catalog::Object;
 
+pub mod accounts;
 pub mod due;
 pub mod fold;
 pub mod lease;
