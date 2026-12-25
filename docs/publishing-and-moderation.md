@@ -227,11 +227,40 @@ Hide from Catalog publishes the catalog without the entry, and an account deleti
 
 The publish writes no request. The sweep acts only on a committed transition, one reachable from a current pointer through `base` links. The pointer write is conditional on the base, so a publish that lost the race leaves a transition nothing reaches. The transition is created only if none is under its key (`If-None-Match: *`), and its key names one signed pointer. One already there came from the same pointer sent before: a retry, a duplicate, or an attempt over a base that has moved since. The node then reads the stored pointer. If it is still the one this publish read, the transition is replaced with this publish's (its base, its `dropped`, a fresh `at`), only if it is unchanged since read (`If-Match`; otherwise 502). If it has moved, the transition is kept and the publish answers 502 `storage unavailable`. The pointer write is conditional on that same stored pointer, so a publish that commits wrote or replaced the transition under its key while the pointer was its base: the transition a committed pointer reaches always names the base it replaced. Its `at` and `dropped` are the last writer's over that base: two copies racing over the same base can leave the losing copy's values, seconds apart.
 
-### The grace and the weekly sweep
+### The grace and the daily sweep
 
-A dropped recording falls due 7 days after the publish that dropped it, and a superseded envelope 7 days after it was replaced. A publish that lists the recording again before then cancels the request; nothing else does. Pushing the recording again after the drop restarts the 7 days from the push, whether a catalog lists it or not. The first sweep after a publish folds its transition, and the first sweep once a request is due deletes it. With a weekly sweep that is about 14 days at worst. After a push, the sweep that finds it doesn't delete, so it is about 14 days after the push at worst, or 21 days after the drop when the push came within the drop's first 7 days.
+A dropped recording falls due 7 days after the publish that dropped it, and a superseded envelope 7 days after it was replaced. A publish that lists the recording again before then cancels the request; nothing else does. Pushing the recording again after the drop restarts the 7 days from the push, whether a catalog lists it or not. The first sweep after a publish folds its transition, and the first sweep once a request is due deletes it. With a daily sweep that is about 8 days. A push restarts them, so then it is about 8 days after the push, or 15 days after the drop when the push came within the drop's first 7 days.
 
-**The 30-day promise depends on running `sweep-deletions --delete` at least weekly.** Nothing runs it automatically.
+**The 30-day promise depends on `sweep-deletions --delete` running.** The node doesn't run it: schedule it daily, with an alarm for a failed or missed run.
+
+### Deleted accounts
+
+When a person deletes their account, identity tells nobody. `sweep-deletions` asks instead: with `[deletion] accounts_table` set, a run looks up every account that has anything stored (a pointer or transition, old versions under a delete marker included; an index record, owner record or deletion request) in identity's DynamoDB account table, in the `[s3]` region.
+
+```toml
+[deletion]
+accounts_table = "credentials"   # no [deletion] section: the check is off
+```
+
+It reads one row at a time, by the account's id (`GetItem`, key `user_id`), and only `user_id` and `deleted_at`:
+
+| The table says | The run |
+|---|---|
+| `deleted_at` is there | erases the account's files, in this run |
+| a row without `deleted_at` | changes nothing: the account is live |
+| no row | keeps everything and reports `kept account <sub>: no account record` |
+| anything else (an error, access denied, a malformed row, no answer in 30 s) | aborts before it changes any record or file |
+| no row for any of the accounts | aborts before it changes any record or file: it is the wrong table |
+
+- **What goes, with no 7 days:** the account's pointers in every version, its publish history, its catalog envelopes (the last, empty one too), and every recording whose owner record names it, with that record. The run writes the requests `request-deletion --all` writes, marked `"accountDeleted": true`, and needs no catalog block or suspension. Marked requests are due only while the account reads deleted, whatever is blocked or suspended.
+- **Looked up again** just before each item goes. A failed lookup there aborts the run at that item.
+- **What stays:** a blocked recording or envelope while its block stands (a later run deletes it once the block is lifted), and every suspension, block, catalog block and audit record.
+- **Until the next run** the catalog stays readable to those entitled to it: nothing hides it at the deletion itself. Run the sweep daily.
+- **A wrong setting shows:** a blank or missing table name, a misspelt key, or a section the config file shouldn't have (`[deletions]`) stops the command. With no `[deletion]` section, the name put under another one included, the report starts with `accounts not looked up: no [deletion] accounts_table`.
+- **If an account reads live again,** the pending marked requests are withdrawn, blocked and suspended or not: `account <sub>: live, <n> deletion requests withdrawn`. Identity never undoes a deletion, so this is the trace of a run that read the wrong table. An operator's own requests stay; `request-deletion` replaces a marked one with the operator's.
+- **An older build** can't read a marked request: its `sweep-deletions` and `request-deletion` abort while one is stored.
+- **What lands afterwards,** from a token issued before the deletion, goes in the next run.
+- **The report** starts with a line per deleted account that still has something stored, before any item: `account <sub>: deleted (deletedAt <unix seconds>), <n> recordings`, `<n>` counting blocked ones too. Its items follow with everyone's (`deleted subject <sub>`, `deleted recording <hash>`, `deleted envelope <hash>`; `would delete` in a dry run).
 
 ### Commands
 
@@ -241,7 +270,7 @@ Each prints its report on stdout and nothing else, so it can be piped or saved; 
 
 | Command | Use |
 |---|---|
-| `sweep-deletions [--delete]` | Weekly: fold transitions into requests and delete what is due. A dry run without `--delete`. |
+| `sweep-deletions [--delete]` | Daily: fold transitions into requests and delete what is due. A dry run without `--delete`. |
 | `request-deletion --subject <sub> (--hash <hash>... \| --all) --reason <text>` | What the publish path can't request: blocked recordings, and everything a creator who can't publish published. |
 | `claim-owners [--write]` | The ownership backfill, before the switch: [`claim-owners`](#claim-owners-the-backfill). |
 | `release-owner --hash <hash> --subject <sub> --reason <text>` | Free a recording owned by an account deleted without emptying its catalog: [`release-owner`](#release-owner). It deletes only the owner record; `request-deletion` deletes the recording too. |
@@ -285,7 +314,7 @@ The requests live under `deletion-requests/`, written only by the sweep and `req
 | `operator/<sub>/<hash>`, scope `hash` | `{"hash","subject","requestedAt","reason","scope","state","deletedAt"?}` | while the hash's block stands: at once, listed or not, whoever owns it |
 | `operator/<sub>/<hash>`, scope `subject` | as above | while `<sub>`'s catalog block and suspension stand, the hash isn't listed or blocked, and its owner record names `<sub>` |
 | `subjects/<sub>` | `{"subject","requestedAt","reason","state","deletedAt"?}` | while `<sub>`'s catalog block and suspension stand |
-| `envelopes/<hash>`: superseded | `{"hash","owner"?,"supersededAt","source","state","deletedAt"?}` | 7 days after it was superseded, while no pointer names it (other than an account's being deleted), it isn't blocked, and its owner's catalog isn't hidden (catalog block or `hideCatalog`), unless an operator asked for everything that owner published (`subjects/<owner>`, pending or deleted) and the owner's catalog block and suspension still stand |
+| `envelopes/<hash>`: superseded | `{"hash","owner"?,"supersededAt","source","state","deletedAt"?}` | 7 days after it was superseded, while no pointer names it (other than an account's being deleted), it isn't blocked, and its owner's catalog isn't hidden (catalog block or `hideCatalog`), unless an operator asked for everything that owner published (`subjects/<owner>`, pending or deleted) and the owner's catalog block and suspension still stand; at once, hidden or not, when the owner's account is [deleted](#deleted-accounts) |
 
 `state` is `pending` or `deleted`; `source` is `transition` or `observed`. A recording whose owner record names another account, or that has none, is kept for manual handling, and so is an envelope whose owner is unknown. A recording with no owner record and nothing left but outboard versions older than `GRACE` is closed instead (step 4).
 
@@ -299,6 +328,7 @@ Then the request is marked `deleted`. Suspension, block, catalog-block and audit
 
 **Output,** on stdout:
 
+- one line per account identity deleted (`account <sub>: deleted (deletedAt <unix seconds>), <n> recordings`, not counted) or has no record of (`kept account <sub>: no account record`), or whose requests were withdrawn (`account <sub>: live, <n> deletion requests withdrawn`);
 - one line per transition that lost its publish: `deleted transition <sub>/<name>: lost its publish` (`would delete` in a dry run), not counted;
 - one line per due item, in the order taken: `deleted <item>` (`would delete` in a dry run), `kept <item>: <why>`, `pushed again <item>` (a recording pushed again after its drop, whose grace restarts from the push; in a dry run too, writing nothing; counted as kept), `deferred <item>: catalog changed`, `failed <item>: <error>`; then `closed recording <hash>` (`would close` in a dry run), counted as closed, or `failed recording <hash>: <error>`, for each recording whose stale requests were closed: the `kept` line of each request it closed, also before a failure, is left out;
 - one per tombstoned item checked: `verified <item>`, `fresh <item>`, `listed again <item>`, `current again <item>`, `recreated <item>`, or `kept <item>: <why>` (in a dry run `would verify <item>`, `would forget <item>: <why>`, `would delete again <item>`);
@@ -367,10 +397,10 @@ A creator whose entitlement lapsed, who is suspended, or whom the decision servi
 
 ### Known gaps
 
-- After an account is deleted through Creator, its pointer and empty envelope stay: nothing tells the node.
+- Without `[deletion] accounts_table`, a deleted account's pointer and empty envelope stay ([Deleted accounts](#deleted-accounts)).
 - An empty-catalog publish requests nothing for a creator whose catalog reads 404 (a pointer from before envelopes, a blocked envelope, a catalog block, `hideCatalog`), and Creator skips it on a 404. On request, follow [Creators who can't publish](#creators-who-cant-publish).
 - A creator whose catalog `GET` hides, by a catalog block or a block on their current envelope, can publish only from a device whose highest `seq` is above the stored pointer's, until the block is lifted. `GET` answers 404, so Creator signs from the highest `seq` the device has used, 1 on a device that never published. Any other device (a new one, or one that didn't make the latest publish) gets 409 `seq must be greater than <n>`, the stored pointer's, and Creator gives up after one retry. Accepted: a block is an operator's hold. A `hideCatalog` suspension, which hides `GET` too, can't hit this gap: a suspended subject can't publish at all while the node gates publishing (`[publishing] required = true`); with it off, a suspension refuses nothing.
-- An account deleted without emptying its catalog keeps owning its recordings, so a new account can't push the same files until an operator runs `release-owner` or `request-deletion`.
+- An account deleted without emptying its catalog keeps owning its recordings until the next sweep erases them ([Deleted accounts](#deleted-accounts)); with the check off, or for a blocked recording, a new account can't push the same files until an operator runs `release-owner` or `request-deletion`.
 - Drops before this shipped are not requests: recordings hidden then stay stored, also after their creator deletes their account. On request, use `request-deletion`.
 - A creator who hides from a Mac without the recording's archive can undo the Hide only within the 7 days: afterwards re-listing needs a push.
 - A publish that lists a hash again between an item's re-check and its delete leaves a listed recording that answers as gone. The sweep reports it: `deleted recording <hash> is listed again`.
@@ -387,38 +417,11 @@ A creator whose entitlement lapsed, who is suspended, or whom the decision servi
 
 - **The instance role** needs `s3:PutObject` and `s3:GetObject` on `<prefix>catalog-transitions/*`: without `s3:PutObject` every publish answers 502 `storage unavailable`, and without `s3:GetObject` so does every resend of a publish whose transition is already stored. Its conditional creates on `moderation/publishers/*` are under [IAM](#iam).
 - **Operators** running any of the four commands need `s3:ListBucket`, `s3:ListBucketVersions`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObjectVersion` on the bucket, under the prefix. They delete only with a `VersionId` (every version, delete markers included), so `s3:DeleteObject` isn't needed.
+- **Whoever runs `sweep-deletions` with `[deletion] accounts_table`** needs `dynamodb:GetItem` on that table and nothing else on it. Limit it to what the command reads (`dynamodb:Attributes` = `user_id`, `deleted_at`; `dynamodb:Select` = `SPECIFIC_ATTRIBUTES`): the rest of a row is the person's.
 
-### The lifecycle rule
+### Old versions
 
-The sweep deletes every version it listed, but an overwrite keeps the old version: old pointers, manifests, request records. So the bucket's lifecycle configuration expires noncurrent versions after 7 days and removes expired delete markers, bucket-wide, beside the existing 1-day rule on `moderation/sessions/` ([Publishing](#1-open-a-publish-session-for-the-iroh-endpoint-that-will-push)). A put replaces the whole configuration, so read the current one first and keep the sessions rule exactly as `get` returns it; the second rule below only stands in for it:
-
-```bash
-aws s3api get-bucket-lifecycle-configuration --bucket <bucket>
-aws s3api put-bucket-lifecycle-configuration --bucket <bucket> --lifecycle-configuration file://lifecycle.json
-```
-
-```json
-{
-  "Rules": [
-    {
-      "ID": "noncurrent-versions-7d",
-      "Status": "Enabled",
-      "Filter": {"Prefix": ""},
-      "NoncurrentVersionExpiration": {"NoncurrentDays": 7},
-      "Expiration": {"ExpiredObjectDeleteMarker": true}
-    },
-    {
-      "ID": "<the existing moderation/sessions/ rule>",
-      "Status": "Enabled",
-      "Filter": {"Prefix": "moderation/sessions/"},
-      "Expiration": {"Days": 1},
-      "NoncurrentVersionExpiration": {"NoncurrentDays": 1}
-    }
-  ]
-}
-```
-
-With an `[s3] prefix`, the sessions rule's `Prefix` starts with it.
+The sweep deletes every version of what it deletes. An overwrite keeps the old version, though: a pointer's, a manifest's, a request record's. There is no bucket-wide lifecycle rule for them, by decision: only the 1-day rule on `moderation/sessions/` ([Publishing](#1-open-a-publish-session-for-the-iroh-endpoint-that-will-push)) is set. A deleted account's old pointer versions go with the account ([Deleted accounts](#deleted-accounts)).
 
 ### Switch day
 
@@ -430,10 +433,10 @@ Ownership, pointer `/2` and deletion ship as three PRs that merge and deploy tog
    1. Against a scratch versioned bucket, never production: `TDF_IROH_S3_VERSIONED_BUCKET=<scratch bucket> AWS_REGION=<region> cargo test --test s3_versioned_test -- --ignored --nocapture` passes. With either variable unset, every test passes without touching S3 and prints `<test> skipped: set TDF_IROH_S3_VERSIONED_BUCKET and AWS_REGION` (shown only with `--nocapture`). A run that prints it proves nothing.
    2. `claim-owners` reports no conflicts; then `claim-owners --write`.
    3. `sweep-deletions` (a dry run) on production completes: no unreadable record. Time it: a `--delete` run costs about one full read per due item, and a dry run about two full reads. It reports each envelope superseded before the switch as `kept envelope <hash>: observed`, and keeps doing so on every dry run: their 7 days start only at the first `--delete` run (step 6).
-   4. The instance role has `s3:PutObject` and `s3:GetObject` on `catalog-transitions/*` ([IAM for deletion](#iam-for-deletion)). The lifecycle rule can go on any time.
+   4. The instance role has `s3:PutObject` and `s3:GetObject` on `catalog-transitions/*` ([IAM for deletion](#iam-for-deletion)).
 4. **Deploy the node with no overlap:** no instance running the old code serves after a new one does. An old instance would overwrite owner records and accept `/1` publishes that write no transition, which breaks the chain the sweep follows. Then run `claim-owners` (a dry run) again. From here `/1` publishes get 422 `invalid bundle: pointer schema must be "arkavo.catalog-pointer/2"`, so Creator rc.2 and earlier TestFlight builds can't publish, update or hide.
 5. **The Creator release that publishes `/2` ships.** Before the switch, test it against a node running this version outside production.
-6. **The operator schedules `sweep-deletions --delete` weekly** from then on, for example in the deploy runbook: nothing in the node runs it. The first `--delete` run after the switch records every envelope superseded before it, each carrying its entries' metadata TDFs, titles included (no transition named them, so the run observes them), and their 7 days start then: the dry runs before it start nothing. The first run 7 or more days later deletes them all in one wave.
+6. **The operator schedules `sweep-deletions --delete` daily** from then on, for example in the deploy runbook: nothing in the node runs it. The first `--delete` run after the switch records every envelope superseded before it, each carrying its entries' metadata TDFs, titles included (no transition named them, so the run observes them), and their 7 days start then: the dry runs before it start nothing. The first run 7 or more days later deletes them all in one wave.
 
 ## Configuration
 

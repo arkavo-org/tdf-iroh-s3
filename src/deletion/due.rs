@@ -47,6 +47,7 @@ pub(super) const NO_OWNER_RECORD: &str = "no owner record";
 const BLOCK_LIFTED: &str = "block lifted";
 const CATALOG_BLOCK_LIFTED: &str = "catalog block lifted";
 const SUSPENSION_LIFTED: &str = "suspension lifted";
+const ACCOUNT_NOT_DELETED: &str = "account not read as deleted";
 const OWNER_HIDDEN: &str = "owner hidden";
 const UNKNOWN_OWNER: &str = "unknown owner";
 
@@ -86,7 +87,11 @@ pub fn view_except(
         .filter(|p| !except.contains(&p.key))
     {
         let subject = canonical_subject(&p.subject);
-        if pending_subject(requests, subject) && all_lifted(moderation, subject).is_none() {
+        let request = requests.subjects.get(subject);
+        if request.is_some_and(|r| {
+            r.state == State::Pending
+                && all_lifted(moderation, subject, r.account_deleted).is_none()
+        }) {
             view.s.insert(p.key.clone());
             continue;
         }
@@ -267,7 +272,11 @@ pub fn due(snapshot: &Snapshot, requests: &Requests, view: &View, now: i64) -> D
             continue;
         }
         // While its catalog block and its suspension stand.
-        match all_lifted(&snapshot.moderation, canonical_subject(sub)) {
+        match all_lifted(
+            &snapshot.moderation,
+            canonical_subject(sub),
+            r.account_deleted,
+        ) {
             None => items.push(Item::Subject(sub.clone())),
             Some(why) => kept.push((format!("subject {sub}"), why)),
         }
@@ -336,7 +345,7 @@ fn operator_kept(
     match r.scope {
         Scope::Hash => (!moderation.blocked.contains(hash)).then_some(BLOCK_LIFTED),
         Scope::Subject => {
-            if let Some(why) = all_lifted(moderation, canonical_subject(sub)) {
+            if let Some(why) = all_lifted(moderation, canonical_subject(sub), r.account_deleted) {
                 Some(why)
             } else if view.l.contains(hash) {
                 Some(STILL_LISTED)
@@ -350,10 +359,11 @@ fn operator_kept(
 }
 
 /// `envelopes/<hash>`: due once `GRACE` has passed since it was
-/// superseded, while it is not current and not blocked, unless its owner's
-/// catalog is hidden (an operator asking for everything the owner
+/// superseded (at once when its owner's account is deleted), while it is
+/// not current and not blocked, unless its owner's catalog is hidden (an operator asking for everything the owner
 /// published lifts that, while the owner's catalog block and suspension
-/// stand) or its owner is unknown.
+/// stand, and so does the owner's account being deleted) or its owner is
+/// unknown.
 fn envelope_kept(
     snapshot: &Snapshot,
     requests: &Requests,
@@ -362,7 +372,9 @@ fn envelope_kept(
     r: &EnvelopeRequest,
     now: i64,
 ) -> Option<&'static str> {
-    if r.superseded_at.saturating_add(GRACE) > now {
+    let owner = envelope_owner(r, &snapshot.catalogs);
+    let account_deleted = owner.is_some_and(|o| snapshot.moderation.deleted.contains(o));
+    if !account_deleted && r.superseded_at.saturating_add(GRACE) > now {
         return Some(WITHIN_GRACE);
     }
     if view.c.contains(hash) {
@@ -371,8 +383,9 @@ fn envelope_kept(
     if snapshot.moderation.blocked.contains(hash) {
         return Some(BLOCKED);
     }
-    match envelope_owner(r, &snapshot.catalogs) {
-        Some(owner) => (snapshot.moderation.hidden.contains(owner)
+    match owner {
+        Some(owner) => (!account_deleted
+            && snapshot.moderation.hidden.contains(owner)
             && !everything_requested(requests, &snapshot.moderation, owner))
         .then_some(OWNER_HIDDEN),
         None if snapshot.envelope_objects.contains(hash) => Some(UNKNOWN_OWNER),
@@ -406,33 +419,41 @@ pub(super) fn envelope_owner<'a>(
 /// lifted, the request holds nothing: a hidden owner's envelopes stay
 /// hidden.
 fn everything_requested(requests: &Requests, moderation: &ModerationView, subject: &str) -> bool {
-    requests.subjects.contains_key(subject) && all_lifted(moderation, subject).is_none()
+    requests
+        .subjects
+        .get(subject)
+        .is_some_and(|r| all_lifted(moderation, subject, r.account_deleted).is_none())
 }
 
 /// The first of `request-deletion --all`'s preconditions for `subject`
 /// (canonical) that no longer stands, as the reason its requests are kept:
-/// its catalog block, then its suspension. `None` while both stand. A
+/// its catalog block, then its suspension. `None` while both stand, or
+/// once identity deleted the account (`accounts`), which stands for both:
+/// it is final, and the account can get no new token. For the account
+/// check's own requests (`account_deleted`) nothing else does: they are
+/// kept while the account doesn't read deleted, whatever stands. A
 /// catalog block hides the catalog but doesn't stop publishing; a
 /// suspension does, so no fresh pointer can appear while the sweep deletes
 /// the account. Every rule that acts on `--all`'s requests re-checks both
 /// through this: `S`, a `subjects/` request, a scope-`subject` request,
 /// the release of a hidden owner's envelopes, and (in the sweep) a deleted
 /// subject's late pointers and the hold on its tombstone.
-pub(super) fn all_lifted(moderation: &ModerationView, subject: &str) -> Option<&'static str> {
-    if !moderation.catalog_blocked.contains(subject) {
+pub(super) fn all_lifted(
+    moderation: &ModerationView,
+    subject: &str,
+    account_deleted: bool,
+) -> Option<&'static str> {
+    if moderation.deleted.contains(subject) {
+        None
+    } else if account_deleted {
+        Some(ACCOUNT_NOT_DELETED)
+    } else if !moderation.catalog_blocked.contains(subject) {
         Some(CATALOG_BLOCK_LIFTED)
     } else if !moderation.suspended.contains(subject) {
         Some(SUSPENSION_LIFTED)
     } else {
         None
     }
-}
-
-fn pending_subject(requests: &Requests, subject: &str) -> bool {
-    requests
-        .subjects
-        .get(subject)
-        .is_some_and(|r| r.state == State::Pending)
 }
 
 /// Why `hash` isn't `sub`'s to delete, per its owner record; `None` when
@@ -523,6 +544,7 @@ mod tests {
                 scope,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
     }
@@ -536,6 +558,7 @@ mod tests {
                 reason: "r".into(),
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
     }
@@ -656,6 +679,36 @@ mod tests {
         done.state = State::Deleted;
         done.deleted_at = Some(NOW);
         assert!(view(&s.catalogs, &r, &s.moderation).s.is_empty());
+    }
+
+    /// The account check's subject request, of an account that doesn't read
+    /// deleted, releases nothing though its catalog block and suspension
+    /// stand: its catalog still lists, and its hidden envelopes stay.
+    #[test]
+    fn the_account_checks_request_releases_nothing_of_a_live_account() {
+        for state in [State::Pending, State::Deleted] {
+            let mut s = Snapshot::default();
+            let mut r = Requests::default();
+            point(&mut s, U, &h("ca"), &[&h("a1")]);
+            block_and_suspend(&mut s, U);
+            envelope(&mut r, &h("cb"), Some(U), NOW - 2 * GRACE);
+            s.envelope_objects.insert(h("cb"));
+            subject(&mut r, U);
+            let request = r.subjects.get_mut(U).unwrap();
+            (request.state, request.account_deleted) = (state, true);
+
+            let v = view(&s.catalogs, &r, &s.moderation);
+            assert_eq!((v.s.len(), v.l), (0, set([h("a1")])));
+            let decision = decide(&s, &r);
+            assert_eq!(decision.due, []);
+            let envelope = kept(format!("envelope {}", h("cb")), OWNER_HIDDEN);
+            assert!(decision.kept.contains(&envelope), "{decision:?}");
+
+            // Once it reads deleted, both go.
+            s.moderation.deleted.insert(U.to_string());
+            let due = decide(&s, &r).due;
+            assert!(due.contains(&Item::Envelope(h("cb"))), "{due:?}");
+        }
     }
 
     #[test]

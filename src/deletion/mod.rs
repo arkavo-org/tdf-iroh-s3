@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::catalog_scan::INDEXES;
 use crate::creator_catalog::Object;
 
+pub mod accounts;
 pub mod due;
 pub mod fold;
 pub mod lease;
@@ -167,6 +168,10 @@ pub struct OperatorRequest {
     pub state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<i64>,
+    /// Made by the account check, for an account identity deleted
+    /// (`accounts`): due only while the account reads deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_deleted: bool,
 }
 
 /// `deletion-requests/subjects/<sub>`: an operator asked for everything
@@ -182,6 +187,10 @@ pub struct SubjectRequest {
     pub state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<i64>,
+    /// Made by the account check, for an account identity deleted
+    /// (`accounts`): due only while the account reads deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_deleted: bool,
 }
 
 /// What one publish changed (spec 3.1), written after its index record and
@@ -344,6 +353,7 @@ mod tests {
             scope: Scope::Hash,
             state: State::Pending,
             deleted_at: None,
+            account_deleted: false,
         };
         round_trips(
             &operator,
@@ -359,6 +369,10 @@ mod tests {
                    "reason": "court order", "scope": "subject", "state": "deleted",
                    "deletedAt": 200}),
         );
+        operator.account_deleted = true;
+        let marked = serde_json::to_value(&operator).unwrap();
+        assert_eq!(marked["accountDeleted"], json!(true));
+        round_trips(&operator, marked);
 
         let mut subject = SubjectRequest {
             subject: "u1".into(),
@@ -366,6 +380,7 @@ mod tests {
             reason: "account closed".into(),
             state: State::Pending,
             deleted_at: None,
+            account_deleted: false,
         };
         round_trips(
             &subject,
@@ -379,6 +394,10 @@ mod tests {
             json!({"subject": "u1", "requestedAt": 100, "reason": "account closed",
                    "state": "deleted", "deletedAt": 200}),
         );
+        subject.account_deleted = true;
+        let marked = serde_json::to_value(&subject).unwrap();
+        assert_eq!(marked["accountDeleted"], json!(true));
+        round_trips(&subject, marked);
     }
 
     #[test]

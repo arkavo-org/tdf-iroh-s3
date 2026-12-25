@@ -48,6 +48,7 @@ fn test_config(data_dir: &str) -> Config {
         http: HttpConfig::default(),
         catalog: CatalogConfig::default(),
         publishing: PublishingConfig::default(),
+        deletion: None,
     }
 }
 

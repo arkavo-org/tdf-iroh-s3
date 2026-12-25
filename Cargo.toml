@@ -21,6 +21,7 @@ opentdf = { version = "0.16.0", default-features = false }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-s3 = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 aws-sdk-ssm = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+aws-sdk-dynamodb = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
@@ -73,6 +74,7 @@ axum-server = { version = "0.8.0", features = ["tls-rustls"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
 tower = { version = "0.5", features = ["util"] }

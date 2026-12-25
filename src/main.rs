@@ -14,6 +14,7 @@ use tdf_iroh_s3::authz::{
 use tdf_iroh_s3::catalogs_api;
 use tdf_iroh_s3::catalogs_v2_api;
 use tdf_iroh_s3::config::{AuthzConfig, Config, PublishDecisions};
+use tdf_iroh_s3::deletion::accounts::{AccountTable, Accounts};
 use tdf_iroh_s3::deletion::lease::{Clock, LOCK, Leased, Taken};
 use tdf_iroh_s3::deletion::operator::{self, Outcome, Requested};
 use tdf_iroh_s3::deletion::sweep::{Aborted, sweep};
@@ -77,7 +78,9 @@ enum Command {
     /// Folds committed catalog transitions into deletion requests, then
     /// deletes each recording, catalog envelope and subject that is due (a
     /// subject's pointers, then its transitions), re-checking each just
-    /// before. One line per item, then counts. Anything unreadable aborts
+    /// before. With [deletion] accounts_table, everything of an account
+    /// identity deleted is due at once, but what is blocked. One line per
+    /// item, then counts. Anything unreadable, or a failed lookup, aborts
     /// the run before it writes anything. Exits 1 if the run aborts or any
     /// item fails. --delete first takes the deletion lease
     /// (deletion-requests/lock), and exits 1 if another run holds it.
@@ -254,19 +257,28 @@ async fn release_owner(config: &Config, hash: &str, subject: &str, reason: &str)
     }
 }
 
-/// `sweep-deletions`: the report, then counts. Exits 1 when any item
+/// `sweep-deletions`: the report, first saying if the account check is off,
+/// then counts. Exits 1 when any item
 /// failed, or when the run aborts: then the lines of what it did until
 /// then, without counts, and the error chain on stderr.
 async fn sweep_deletions(config: &Config, delete: bool) -> Result<()> {
+    let accounts = match &config.deletion {
+        None => {
+            println!("accounts not looked up: no [deletion] accounts_table");
+            None
+        }
+        Some(d) => Some(AccountTable::connect(&config.s3.region, &d.accounts_table).await),
+    };
+    let accounts = accounts.as_ref().map(|a| a as &dyn Accounts);
     // A dry run writes nothing, and takes no lease.
     let swept = if delete {
         let leased = take_lease(config, "sweep-deletions --delete").await?;
-        let swept = sweep(&leased, true, moderation::now_secs()).await;
+        let swept = sweep(&leased, accounts, true, moderation::now_secs()).await;
         release(leased).await;
         swept
     } else {
         let s3 = S3Client::from_config(&config.s3).await?;
-        sweep(&s3, false, moderation::now_secs()).await
+        sweep(&s3, accounts, false, moderation::now_secs()).await
     };
     let report = match swept {
         Ok(report) => report,
@@ -312,6 +324,9 @@ async fn request_deletion(
             Outcome::Rescoped => println!(
                 "requested {key} (replaces a pending scope-{other_scope} request): {reason}"
             ),
+            Outcome::TakenOver => {
+                println!("requested {key} (replaces the account check's request): {reason}")
+            }
             Outcome::Exists => println!("exists {key}"),
         }
     }
@@ -368,6 +383,9 @@ async fn main() -> Result<()> {
     let config = Config::from_file(&cli.config)?;
     info!("Config loaded from {:?}", cli.config);
     info!("S3: {}:{}", config.s3.bucket, config.s3.region);
+    if let Some(Command::SweepDeletions { .. }) = cli.command {
+        tdf_iroh_s3::config::refuse_unknown_sections(&cli.config)?;
+    }
     match cli.command {
         Some(Command::ClaimOwners { write }) => return claim_owners(&config, write).await,
         Some(Command::ReleaseOwner {

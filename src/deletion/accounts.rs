@@ -1,0 +1,531 @@
+//! Deleted accounts: the sweep asks identity's account table about each
+//! account with stored files ([`Reader::first`]), and erases what a deleted
+//! one left ([`request`]), as if an operator had asked for everything the
+//! account published (`request-deletion --all`), but on identity's word in
+//! place of a catalog block and a suspension, and with no grace.
+//!
+//! A deletion is final at identity, so an account found deleted once needs
+//! no other proof; it is looked up again before each delete all the same.
+//! No row and any error are never read as deleted: the first keeps the
+//! files and is reported, the second stops the run.
+
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+use anyhow::Context;
+use aws_sdk_dynamodb::Client;
+use aws_sdk_dynamodb::error::ProvideErrorMetadata;
+use aws_sdk_dynamodb::types::AttributeValue;
+use futures::future::BoxFuture;
+
+use super::due::envelope_owner;
+use super::operator::deletes;
+use super::snapshot::{self, Requests, Snapshot};
+use super::{
+    OperatorRequest, Scope, State, SubjectRequest, TRANSITIONS, operator_key, subject_key,
+};
+use crate::catalog_scan::POINTERS;
+use crate::moderation::{canonical_subject, is_canonical_subject};
+use crate::object_store::ObjectStore;
+
+/// The reason on the requests a deleted account's erasure writes.
+const REASON: &str = "account deleted";
+
+/// How long one lookup may take, its retries included.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+const USER_ID: &str = "user_id";
+const DELETED_AT: &str = "deleted_at";
+
+/// What identity's account table says of one account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Account {
+    /// Its row carries no `deleted_at`.
+    Live,
+    /// Its row's `deleted_at` (Unix seconds). Final: identity never undoes
+    /// a deletion, and never removes the row.
+    Deleted(i64),
+    /// There is no row: a subject that was never an account (a service
+    /// client, an agent), or a row removed by hand.
+    NoRecord,
+}
+
+/// Identity's account table, as the sweep reads it.
+pub trait Accounts: Send + Sync {
+    /// The account whose id is `sub` (canonical). `Err` whenever the table
+    /// doesn't clearly say: never taken for an answer.
+    fn account<'a>(&'a self, sub: &'a str) -> BoxFuture<'a, anyhow::Result<Account>>;
+}
+
+/// The table in DynamoDB: key `user_id` (S), and `deleted_at` (N) on the
+/// row of a deleted account, which is all the sweep reads. The rest of a
+/// row is the person's (passkeys, username): the sweep's role is granted
+/// `GetItem` on these two attributes only, so the projection is required.
+pub struct AccountTable {
+    client: Client,
+    table: String,
+}
+
+impl AccountTable {
+    /// `table` in `region`, with the default AWS credential chain.
+    pub async fn connect(region: &str, table: &str) -> Self {
+        let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(aws_sdk_dynamodb::config::Region::new(region.to_string()))
+            .load()
+            .await;
+        Self::new(Client::new(&config), table)
+    }
+
+    fn new(client: Client, table: &str) -> Self {
+        Self {
+            client,
+            table: table.to_string(),
+        }
+    }
+}
+
+impl Accounts for AccountTable {
+    fn account<'a>(&'a self, sub: &'a str) -> BoxFuture<'a, anyhow::Result<Account>> {
+        Box::pin(async move {
+            let call = format!("account {sub}: dynamodb GetItem on {} failed", self.table);
+            let lookup = self
+                .client
+                .get_item()
+                .table_name(&self.table)
+                .key(USER_ID, AttributeValue::S(sub.to_string()))
+                .projection_expression(format!("{USER_ID}, {DELETED_AT}"))
+                .consistent_read(true)
+                .send();
+            let answer = tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("{call}: no answer in {} s", LOOKUP_TIMEOUT.as_secs())
+                })?
+                .map_err(|e| {
+                    // Never the error's debug form: it holds the response.
+                    match e.code() {
+                        Some(code) => anyhow::anyhow!("{call}: {code}"),
+                        None => anyhow::Error::new(e).context(call.clone()),
+                    }
+                })?;
+            let Some(row) = answer.item else {
+                return Ok(Account::NoRecord);
+            };
+            let unclear = || format!("account {sub}: its row is unreadable");
+            anyhow::ensure!(
+                row.get(USER_ID)
+                    .and_then(|v| v.as_s().ok())
+                    .map(String::as_str)
+                    == Some(sub),
+                unclear()
+            );
+            let Some(at) = row.get(DELETED_AT) else {
+                return Ok(Account::Live);
+            };
+            let at: i64 = at
+                .as_n()
+                .ok()
+                .and_then(|n| n.parse().ok())
+                .filter(|at| *at > 0)
+                .with_context(unclear)?;
+            Ok(Account::Deleted(at))
+        })
+    }
+}
+
+/// Reads the bucket for one run, each time with which accounts are deleted.
+pub struct Reader<'a, O> {
+    pub store: &'a O,
+    /// `None`: the check is off, and no account reads deleted.
+    accounts: Option<&'a dyn Accounts>,
+    /// The accounts the first read found deleted: all that later reads look
+    /// up again. One deleted meanwhile is the next run's.
+    deleted: BTreeSet<String>,
+}
+
+impl<'a, O: ObjectStore> Reader<'a, O> {
+    pub fn new(store: &'a O, accounts: Option<&'a dyn Accounts>) -> Self {
+        Self {
+            store,
+            accounts,
+            deleted: BTreeSet::new(),
+        }
+    }
+
+    /// The run's first read, and what the table says of each account with
+    /// anything stored ([`holders`]), by id.
+    pub async fn first(&mut self) -> anyhow::Result<(Snapshot, Vec<(String, Account)>)> {
+        let mut snapshot = snapshot::read(self.store).await?;
+        let mut found = Vec::new();
+        if let Some(accounts) = self.accounts {
+            snapshot.once_published = once_published(self.store).await?;
+            for sub in holders(&snapshot) {
+                let account = accounts.account(&sub).await?;
+                if let Account::Deleted(_) = account {
+                    self.deleted.insert(sub.clone());
+                }
+                found.push((sub, account));
+            }
+            let unknown = |(_, account): &(String, Account)| *account == Account::NoRecord;
+            anyhow::ensure!(
+                found.is_empty() || !found.iter().all(unknown),
+                "none of the {} accounts with stored files has a row in the account table: \
+                 is [deletion] accounts_table the right one?",
+                found.len()
+            );
+        }
+        snapshot.moderation.deleted = self.deleted.iter().cloned().collect();
+        Ok((snapshot, found))
+    }
+
+    /// Read everything again, and look up again each account the first
+    /// read found deleted.
+    pub async fn again(&self) -> anyhow::Result<Snapshot> {
+        let mut snapshot = snapshot::read(self.store).await?;
+        if let Some(accounts) = self.accounts {
+            for sub in &self.deleted {
+                if let Account::Deleted(_) = accounts.account(sub).await? {
+                    snapshot.moderation.deleted.insert(sub.clone());
+                }
+            }
+        }
+        Ok(snapshot)
+    }
+}
+
+/// Whose catalog was ever published, canonical, by every version still
+/// stored of a pointer or a transition: a delete marker hides an object from
+/// the snapshot, not its versions from the bucket.
+async fn once_published<O: ObjectStore>(store: &O) -> anyhow::Result<BTreeSet<String>> {
+    let mut subjects = BTreeSet::new();
+    for prefix in [POINTERS, TRANSITIONS] {
+        let listed = store
+            .list_versions(prefix)
+            .await
+            .with_context(|| format!("listing the versions under {prefix}"))?;
+        for v in &listed {
+            let name = v.key.strip_prefix(prefix).unwrap_or(&v.key);
+            let name = name.split('/').next().unwrap_or(name);
+            // A folder placeholder names nobody.
+            let sub = canonical_subject(name);
+            if is_canonical_subject(sub) {
+                subjects.insert(sub.to_string());
+            }
+        }
+    }
+    Ok(subjects)
+}
+
+/// Every account the bucket holds anything of, canonical: the subjects of
+/// its pointers and transitions (old versions too), index records and owner
+/// records, and those deletion requests name.
+fn holders(snapshot: &Snapshot) -> BTreeSet<String> {
+    let requests = &snapshot.requests;
+    let published = snapshot.once_published.iter();
+    published
+        .chain(snapshot.catalogs.indexes.values().map(|i| &i.owner))
+        .chain(snapshot.owners.values())
+        .chain(requests.recordings.keys().map(|(sub, _)| sub))
+        .chain(requests.operator.keys().map(|(sub, _)| sub))
+        .chain(requests.subjects.keys())
+        .chain(requests.envelopes.values().filter_map(|r| r.owner.as_ref()))
+        .map(|sub| canonical_subject(sub).to_string())
+        .collect()
+}
+
+/// Ask, in `requests`, for everything the deleted account `sub` still has
+/// in `snapshot` to go: a scope-`subject` request for each recording its
+/// owner record gives `sub`, and each its catalog lists that has no owner
+/// record (kept for that, and so reported); and a `subjects/` request while
+/// it has any version of a pointer or a transition. They are marked
+/// `account_deleted`: only an account that reads deleted has them due. A
+/// tombstone is asked for again: what is stored now came after it. Its
+/// envelopes need no new request: the sweep observes them once their
+/// pointer is going. How many recordings.
+pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64) -> usize {
+    let catalogs = &snapshot.catalogs;
+    let mut hashes: BTreeSet<&String> = snapshot
+        .owners
+        .iter()
+        .filter(|(_, owner)| *owner == sub)
+        .map(|(hash, _)| hash)
+        .collect();
+    for p in catalogs.pointers.iter().filter(|p| p.subject == sub) {
+        let listed = catalogs.live_hashes(p).into_iter().flatten();
+        hashes.extend(listed.filter(|hash| !snapshot.owners.contains_key(*hash)));
+    }
+    let published = snapshot.once_published.contains(sub);
+
+    for hash in &hashes {
+        let key = (sub.to_string(), hash.to_string());
+        let stands = requests.operator.get(&key).is_some_and(|r| {
+            r.state == State::Pending
+                && (r.scope == Scope::Subject
+                    || deletes(r.scope, hash, &snapshot.moderation.blocked))
+        });
+        if !stands {
+            let r = OperatorRequest {
+                hash: hash.to_string(),
+                subject: sub.to_string(),
+                requested_at: now,
+                reason: REASON.to_string(),
+                scope: Scope::Subject,
+                state: State::Pending,
+                deleted_at: None,
+                account_deleted: true,
+            };
+            requests.operator.insert(key, r);
+        }
+    }
+    let pending = |r: &SubjectRequest| r.state == State::Pending;
+    if published && !requests.subjects.get(sub).is_some_and(pending) {
+        let r = SubjectRequest {
+            subject: sub.to_string(),
+            requested_at: now,
+            reason: REASON.to_string(),
+            state: State::Pending,
+            deleted_at: None,
+            account_deleted: true,
+        };
+        requests.subjects.insert(sub.to_string(), r);
+    }
+    for r in requests.envelopes.values_mut() {
+        let ours = envelope_owner(r, catalogs) == Some(sub);
+        if ours && r.state == State::Deleted && snapshot.envelope_objects.contains(&r.hash) {
+            (r.state, r.deleted_at) = (State::Pending, None);
+        }
+    }
+    hashes.len()
+}
+
+/// Take back, from `requests`, what [`request`] asked for in an earlier run
+/// for `sub`, which reads live now: its pending requests marked
+/// `account_deleted`. An operator's stay. The keys of their records.
+///
+/// Identity never undoes a deletion, so this is the trace of a run that read
+/// the wrong table.
+pub fn withdraw(requests: &mut Requests, sub: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    requests.operator.retain(|(owner, hash), r| {
+        let ours = owner == sub && r.account_deleted && r.state == State::Pending;
+        if ours {
+            keys.push(operator_key(owner, hash));
+        }
+        !ours
+    });
+    let subject = requests.subjects.get(sub);
+    if subject.is_some_and(|r| r.account_deleted && r.state == State::Pending) {
+        requests.subjects.remove(sub);
+        keys.push(subject_key(sub));
+    }
+    keys
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// An account table in memory. An account not in it has no record.
+    #[derive(Default)]
+    pub struct FakeAccounts {
+        rows: Mutex<HashMap<String, Account>>,
+        /// Once this many lookups were answered, every other one fails.
+        fail_after: Option<usize>,
+        /// An account whose first lookup alone reads deleted.
+        flickers: Option<String>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl FakeAccounts {
+        pub fn new(rows: &[(&str, Account)]) -> Self {
+            let rows = rows.iter().map(|(sub, a)| (sub.to_string(), *a)).collect();
+            Self {
+                rows: Mutex::new(rows),
+                ..Self::default()
+            }
+        }
+
+        pub fn failing_after(mut self, answered: usize) -> Self {
+            self.fail_after = Some(answered);
+            self
+        }
+
+        pub fn deleted_once(mut self, sub: &str) -> Self {
+            self.flickers = Some(sub.to_string());
+            self
+        }
+
+        /// Every account looked up, in order.
+        pub fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl Accounts for FakeAccounts {
+        fn account<'a>(&'a self, sub: &'a str) -> BoxFuture<'a, anyhow::Result<Account>> {
+            Box::pin(async move {
+                let mut asked = self.asked.lock().unwrap();
+                anyhow::ensure!(
+                    self.fail_after.is_none_or(|n| asked.len() < n),
+                    "the account table is down"
+                );
+                let again = asked.iter().any(|a| a == sub);
+                asked.push(sub.to_string());
+                if self.flickers.as_deref() == Some(sub) && again {
+                    return Ok(Account::Live);
+                }
+                let rows = self.rows.lock().unwrap();
+                Ok(rows.get(sub).copied().unwrap_or(Account::NoRecord))
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region, retry::RetryConfig};
+    use axum::http::{HeaderMap, StatusCode};
+    use serde_json::{Value, json};
+    use std::sync::{Arc, Mutex};
+
+    const U: &str = "550e8400-e29b-41d4-a716-446655440000";
+
+    /// The answer for `U` from a table that sends `status` and `body`, and
+    /// the one request it got: its operation and its body.
+    async fn asked(status: u16, body: Value) -> (anyhow::Result<Account>, (String, Value)) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let app = axum::Router::new().fallback(move |headers: HeaderMap, sent: String| {
+            let target = headers["x-amz-target"].to_str().unwrap().to_string();
+            let sent = serde_json::from_str(&sent).unwrap();
+            record.lock().unwrap().push((target, sent));
+            let status = StatusCode::from_u16(status).unwrap();
+            let kind = [("content-type", "application/x-amz-json-1.0")];
+            let answer = (status, kind, body.to_string());
+            async move { answer }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let config = aws_sdk_dynamodb::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("k", "s", None, None, "test"))
+            .retry_config(RetryConfig::disabled())
+            .endpoint_url(url)
+            .build();
+        let table = AccountTable::new(Client::from_conf(config), "test-accounts");
+        let answer = table.account(U).await;
+        let mut seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        (answer, seen.remove(0))
+    }
+
+    /// The role is granted exactly this read: `GetItem`, these
+    /// two attributes.
+    #[tokio::test]
+    async fn only_the_id_and_the_deletion_time_are_read() {
+        let row = json!({"Item": {"user_id": {"S": U}, "deleted_at": {"N": "1791200000"}}});
+        let (answer, (operation, sent)) = asked(200, row).await;
+        assert_eq!(answer.unwrap(), Account::Deleted(1_791_200_000));
+        assert_eq!(operation, "DynamoDB_20120810.GetItem");
+        assert_eq!(
+            sent,
+            json!({
+                "TableName": "test-accounts",
+                "Key": {"user_id": {"S": U}},
+                "ProjectionExpression": "user_id, deleted_at",
+                "ConsistentRead": true,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_row_without_the_time_is_live_and_no_row_is_no_record() {
+        let live = json!({"Item": {"user_id": {"S": U}}});
+        assert_eq!(asked(200, live).await.0.unwrap(), Account::Live);
+        assert_eq!(asked(200, json!({})).await.0.unwrap(), Account::NoRecord);
+    }
+
+    /// A failed lookup names the call and AWS's error code, so a broken
+    /// grant is plain in the report, and nothing else of the response.
+    #[tokio::test]
+    async fn a_failure_names_the_call_and_the_code_alone() {
+        let denied = json!({
+            "__type": "com.amazonaws.dynamodb.v20120810#AccessDeniedException",
+            "Message": "secret-in-response",
+        });
+        let error = asked(400, denied).await.0.unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            format!("account {U}: dynamodb GetItem on test-accounts failed: AccessDeniedException")
+        );
+        // Not a DynamoDB answer at all.
+        let error = asked(500, json!("secret-in-response")).await.0.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("dynamodb GetItem on test-accounts failed"),
+            "{error}"
+        );
+        assert!(!error.contains("secret-in-response"), "{error}");
+    }
+
+    /// Only a clear answer is one.
+    #[tokio::test]
+    async fn anything_else_is_an_error() {
+        for (status, body) in [
+            (
+                400,
+                json!({"__type": "com.amazonaws.dynamodb.v20120810#AccessDeniedException"}),
+            ),
+            (500, json!({})),
+            (200, json!({"Item": {"deleted_at": {"N": "1791200000"}}})),
+            (
+                200,
+                json!({"Item": {"user_id": {"S": "another"}, "deleted_at": {"N": "1791200000"}}}),
+            ),
+            (
+                200,
+                json!({"Item": {"user_id": {"S": U}, "deleted_at": {"S": "1791200000"}}}),
+            ),
+            (
+                200,
+                json!({"Item": {"user_id": {"S": U}, "deleted_at": {"N": "0"}}}),
+            ),
+            (
+                200,
+                json!({"Item": {"user_id": {"S": U}, "deleted_at": {"NULL": true}}}),
+            ),
+        ] {
+            let (answer, _) = asked(status, body.clone()).await;
+            let error = answer.expect_err(&format!("{status} {body}"));
+            assert!(format!("{error:#}").contains(U), "{error:#}");
+        }
+    }
+
+    /// A table that never answers is an error after 30 s, not a run that
+    /// hangs with the lease held.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_without_an_answer_fails_after_30_s() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = aws_sdk_dynamodb::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("k", "s", None, None, "test"))
+            .timeout_config(aws_sdk_dynamodb::config::timeout::TimeoutConfig::disabled())
+            .endpoint_url(format!("http://{}", listener.local_addr().unwrap()))
+            .build();
+        let table = AccountTable::new(Client::from_conf(config), "test-accounts");
+        let start = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(Duration::from_secs(300), table.account(U)).await;
+        let error = answer.expect("no limit").unwrap_err();
+        assert_eq!(start.elapsed().as_secs(), 30);
+        assert_eq!(
+            format!("{error:#}"),
+            format!("account {U}: dynamodb GetItem on test-accounts failed: no answer in 30 s")
+        );
+    }
+}

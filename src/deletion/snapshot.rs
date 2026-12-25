@@ -46,6 +46,10 @@ pub struct Snapshot {
     /// Every catalog hash with an object under `catalog-documents/`,
     /// `catalog-outboards/` or `catalog-indexes/`.
     pub envelope_objects: BTreeSet<String>,
+    /// Whose catalog was ever published, by the versions still stored
+    /// ([`super::accounts::Reader::first`] fills it, when it looks accounts
+    /// up).
+    pub once_published: BTreeSet<String>,
 }
 
 /// Every deletion request, by the names in its key.
@@ -74,6 +78,9 @@ pub struct ModerationView {
     pub hidden: HashSet<String>,
     /// Canonical subjects with an active suspension, `hideCatalog` or not.
     pub suspended: HashSet<String>,
+    /// Canonical subjects whose account identity deleted. [`read`] leaves it
+    /// empty: `accounts::Reader` fills it.
+    pub deleted: HashSet<String>,
 }
 
 /// Read everything the sweep decides on, strictly (see the module doc).
@@ -107,6 +114,7 @@ pub async fn read<O: ObjectStore>(store: &O) -> anyhow::Result<Snapshot> {
         moderation,
         owners,
         envelope_objects,
+        once_published: BTreeSet::new(),
     })
 }
 
@@ -654,6 +662,7 @@ mod tests {
                     scope: Scope::Hash,
                     state: State::Deleted,
                     deleted_at: Some(20),
+                    account_deleted: false,
                 })
                 .unwrap(),
             ),
@@ -665,6 +674,7 @@ mod tests {
                     reason: "r".into(),
                     state: State::Pending,
                     deleted_at: None,
+                    account_deleted: false,
                 })
                 .unwrap(),
             ),

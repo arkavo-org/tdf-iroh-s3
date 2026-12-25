@@ -47,6 +47,9 @@ pub enum Outcome {
     /// keeps a blocked hash, and scope `hash` keeps one whose block was
     /// lifted. The requested scope replaces it.
     Rescoped,
+    /// There was a pending request of the account check's (`accounts`),
+    /// which goes when the account reads live: the operator's replaces it.
+    TakenOver,
     /// There was a pending request, and it is left as it was.
     Exists,
 }
@@ -147,6 +150,7 @@ pub async fn request_all<O: ObjectStore>(
     let outcome = match snapshot.requests.subjects.get(sub) {
         None => Outcome::Requested,
         Some(r) if r.state == State::Deleted => Outcome::Renewed,
+        Some(r) if r.account_deleted => Outcome::TakenOver,
         Some(_) => Outcome::Exists,
     };
     let record = SubjectRequest {
@@ -155,6 +159,7 @@ pub async fn request_all<O: ObjectStore>(
         reason: reason.to_string(),
         state: State::Pending,
         deleted_at: None,
+        account_deleted: false,
     };
     out.push(write(store, key, outcome, &record).await?);
     Ok(out)
@@ -179,6 +184,7 @@ async fn request_one<O: ObjectStore>(
     let outcome = match existing {
         None => Outcome::Requested,
         Some(r) if r.state == State::Deleted => Outcome::Renewed,
+        Some(r) if r.account_deleted => Outcome::TakenOver,
         Some(r) if r.scope != scope && !deletes(r.scope, hash, &snapshot.moderation.blocked) => {
             Outcome::Rescoped
         }
@@ -192,6 +198,7 @@ async fn request_one<O: ObjectStore>(
         scope,
         state: State::Pending,
         deleted_at: None,
+        account_deleted: false,
     };
     write(store, key, outcome, &record).await
 }
@@ -199,7 +206,7 @@ async fn request_one<O: ObjectStore>(
 /// Whether a request of `scope` can delete `hash` with the blocks as they
 /// stand (`due.rs`): scope `hash` only while it is blocked, scope
 /// `subject` only while it isn't.
-fn deletes(scope: Scope, hash: &str, blocked: &HashSet<String>) -> bool {
+pub(super) fn deletes(scope: Scope, hash: &str, blocked: &HashSet<String>) -> bool {
     match scope {
         Scope::Hash => blocked.contains(hash),
         Scope::Subject => !blocked.contains(hash),
@@ -229,7 +236,7 @@ async fn write<O: ObjectStore, T: Serialize>(
                 Outcome::Exists
             }
         }
-        Outcome::Renewed | Outcome::Rescoped => {
+        Outcome::Renewed | Outcome::Rescoped | Outcome::TakenOver => {
             store
                 .put(&key, body())
                 .await
@@ -355,6 +362,7 @@ mod tests {
             scope,
             state: State::Pending,
             deleted_at: None,
+            account_deleted: false,
         }
     }
 
@@ -365,6 +373,7 @@ mod tests {
             reason: WHY.to_string(),
             state: State::Pending,
             deleted_at: None,
+            account_deleted: false,
         }
     }
 
@@ -692,6 +701,40 @@ mod tests {
         let out = request_all(&m, U, WHY, NOW).await.unwrap();
         assert_eq!(out.last().unwrap().outcome, Outcome::Renewed);
         assert_eq!(read_back(&m).await.subjects[U], subject(U));
+    }
+
+    /// A pending request of the account check's goes when the account reads
+    /// live, so an operator's replaces it.
+    #[tokio::test]
+    async fn an_operators_request_replaces_the_account_checks() {
+        let m = MemObjects::default();
+        block_and_suspend(&m, U);
+        owner(&m, &h("a1"), U);
+        let checks = OperatorRequest {
+            account_deleted: true,
+            ..operator(U, &h("a1"), Scope::Subject)
+        };
+        m.insert(
+            &operator_key(U, &h("a1")),
+            serde_json::to_vec(&checks).unwrap(),
+        );
+        let checks = SubjectRequest {
+            account_deleted: true,
+            ..subject(U)
+        };
+        m.insert(&subject_key(U), serde_json::to_vec(&checks).unwrap());
+
+        let out = request_all(&m, U, WHY, NOW).await.unwrap();
+        assert!(
+            out.iter().all(|r| r.outcome != Outcome::Exists) && out.len() == 2,
+            "{out:?}"
+        );
+        let back = read_back(&m).await;
+        assert_eq!(
+            back.operator[&(U.to_string(), h("a1"))],
+            operator(U, &h("a1"), Scope::Subject)
+        );
+        assert_eq!(back.subjects[U], subject(U));
     }
 
     /// One key holds one operator request, of either scope. A pending one
