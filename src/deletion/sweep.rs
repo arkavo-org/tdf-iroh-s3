@@ -107,10 +107,12 @@ const CATALOG_CHANGED: &str = "catalog changed";
 
 /// Why a tombstone is forgotten with its objects kept (spec 3.4 step 7):
 /// one was written more than [`VERIFY_AFTER`] after the delete; the
-/// recording is listed; the envelope is current.
+/// recording is listed; the envelope is current; another account stored the
+/// envelope again.
 const FRESH: &str = "fresh";
 const LISTED_AGAIN: &str = "listed again";
 const CURRENT_AGAIN: &str = "current again";
+const ANOTHERS: &str = "stored by another account";
 
 /// What a failed final read (spec 3.4 step 8) reports as failed.
 const FINAL_READ: &str = "final read";
@@ -514,7 +516,9 @@ async fn run<O: ObjectStore>(
 }
 
 /// Spec 3.4 step 4: [`due::observe`], each request's `owner` read from its
-/// document's `owner` metadata, canonical. Only reads.
+/// document's `owner` metadata, canonical. One whose owner's account reads
+/// deleted is the account check's, marked: were the reading wrong, it is
+/// withdrawn, and no 7 days have run. Only reads.
 async fn observe<O: ObjectStore>(
     store: &O,
     snapshot: &Snapshot,
@@ -524,17 +528,10 @@ async fn observe<O: ObjectStore>(
 ) -> anyhow::Result<Vec<EnvelopeRequest>> {
     let mut observed = due::observe(snapshot, requests, view, now);
     for r in &mut observed {
-        let key = format!("{DOCUMENTS}{}", r.hash);
-        let owner = store
-            .head_owner(&key)
-            .await
-            .with_context(|| format!("{key} unreadable"))?;
-        if let Some(Some(owner)) = owner {
-            anyhow::ensure!(
-                valid_subject(&owner),
-                "{key} unreadable: its owner {owner:?} is not a subject"
-            );
-            r.owner = Some(canonical_subject(&owner).to_string());
+        r.owner = accounts::document_owner(store, &r.hash).await?;
+        let owner = due::envelope_owner(r, &snapshot.catalogs);
+        if let Some(owner) = owner.filter(|o| snapshot.moderation.deleted.contains(*o)) {
+            (r.owner, r.account_deleted) = (Some(owner.to_string()), true);
         }
     }
     Ok(observed)
@@ -1408,6 +1405,7 @@ async fn verify_tombstones<O: ObjectStore>(
             match &group.item {
                 Item::Recording { hash, .. } if view.l.contains(hash) => Some(LISTED_AGAIN),
                 Item::Envelope(hash) if view.c.contains(hash) => Some(CURRENT_AGAIN),
+                Item::Envelope(hash) if anothers(&read, requests, hash) => Some(ANOTHERS),
                 _ if objects.is_empty() => None,
                 _ => {
                     again(
@@ -1664,6 +1662,19 @@ async fn remove<O: ObjectStore>(store: &O, group: &Tombstones) -> anyhow::Result
         delete_record(store, &t.key()).await?;
     }
     Ok(())
+}
+
+/// Whether `hash`, an envelope the sweep deleted, is stored again by an
+/// account other than the one its request names. It is that account's then:
+/// without the tombstone it is observed anew, with its own 7 days.
+fn anothers(read: &Snapshot, requests: &Requests, hash: &str) -> bool {
+    let named = requests
+        .envelopes
+        .get(hash)
+        .and_then(|r| r.owner.as_deref());
+    named
+        .zip(read.restored_by.get(hash))
+        .is_some_and(|(named, now)| canonical_subject(named) != now)
 }
 
 /// Rule 3: objects came back, none of them fresh (each written by an hour
@@ -5929,6 +5940,154 @@ mod tests {
             // Superseded as of now, like any envelope nothing names.
             let r: EnvelopeRequest = record(&m, &envelope_key(&hash)).await;
             assert_eq!((r.superseded_at, r.account_deleted), (NOW + 86_400, false));
+        }
+
+        /// A run that read a live account as deleted leaves no clock running
+        /// on its current envelope: when its pointer goes later, the envelope
+        /// has its whole 7 days. An envelope a publish replaced keeps its own.
+        #[tokio::test]
+        async fn a_misread_account_keeps_its_envelopes_grace() {
+            for (then, owner_known) in [
+                (Account::Live, true),
+                (Account::NoRecord, true),
+                (Account::Live, false),
+            ] {
+                let m = bucket();
+                stored(&m, U, refs(&ours()));
+                stored(&m, U2, refs(&theirs()));
+                let [replaced, current] = ["1", "2"].map(|n| format!("{U} {n}"));
+                let [replaced, current] = [replaced, current].map(|d| catalog(d.as_bytes()));
+                let document = format!("catalog-documents/{current}");
+                if !owner_known {
+                    // Its index record still says whose it is.
+                    m.insert(&document, "no owner metadata");
+                }
+                let accounts = live().first(U, &[Account::Deleted(AT), then]);
+                let report = sweep(&m, &accounts, true, NOW).await;
+                assert_eq!((report.deleted, report.doubtful), (0, 1), "{report}");
+                let r: EnvelopeRequest = record(&m, &envelope_key(&current)).await;
+                assert_eq!((r.owner.as_deref(), r.account_deleted), (Some(U), true));
+                let r: EnvelopeRequest = record(&m, &envelope_key(&replaced)).await;
+                assert_eq!((r.superseded_at, r.account_deleted), (NOW - 60, false));
+
+                m.delete_current(&pointer_of(U));
+                let hidden = NOW + 8 * 86_400;
+                for (now, there) in [
+                    (hidden, true),
+                    (hidden + GRACE - 1, true),
+                    (hidden + GRACE, false),
+                ] {
+                    m.set_now(now);
+                    let report = sweep(&m, &accounts, true, now).await;
+                    assert_eq!(report.failures, 0, "{report}");
+                    assert_eq!(!gone(&m, &document).await, there, "{now}: {report}");
+                }
+            }
+        }
+
+        /// The verify step asks again too: what came back after a deletion
+        /// stays once the account reads otherwise, at either of its lookups.
+        #[tokio::test]
+        async fn the_verify_step_looks_the_account_up_again() {
+            for lookups in 1..=3 {
+                let m = bucket();
+                let hash = h("a1");
+                m.set_now(NOW - 2 * VERIFY_AFTER);
+                asked_by_the_check(&m, std::slice::from_ref(&hash), "deleted");
+                let blob = format!("blobs/{hash}");
+                m.insert(&blob, "blob");
+                m.set_now(NOW);
+                let accounts = live().first(U, &[Account::Deleted(AT)].repeat(lookups));
+                let report = sweep(&m, &accounts, true, NOW).await;
+                assert_eq!(report.failures, 0, "{report}");
+                // The first read, the verify read, and the one before the delete.
+                assert_eq!(gone(&m, &blob).await, lookups == 3, "{lookups}: {report}");
+                // Deleted or not: the final read looks it up once more.
+                assert_eq!(report.doubtful, 1, "{report}");
+            }
+        }
+
+        /// Each deleted account is looked up again, not only the first.
+        #[tokio::test]
+        async fn every_deleted_account_is_looked_up_again() {
+            for (gone, live, hashes) in [(U, U2, theirs()), (U2, U, ours())] {
+                let m = bucket();
+                stored(&m, U, refs(&ours()));
+                stored(&m, U2, refs(&theirs()));
+                let rows = [(gone, Account::Deleted(AT)), (live, Account::Live)];
+                let accounts = FakeAccounts::new(&rows).first(live, &[Account::Deleted(AT)]);
+                let report = sweep(&m, &accounts, true, NOW).await;
+                assert!(has(&report, &format!("deleted subject {gone}")), "{report}");
+                assert!(
+                    m.get(&pointer_of(live)).await.unwrap().is_some(),
+                    "{report}"
+                );
+                for hash in &hashes {
+                    for key in recording_keys(hash) {
+                        assert!(m.get(&key).await.unwrap().is_some(), "{key}: {report}");
+                    }
+                }
+            }
+        }
+
+        /// A deleted account's envelope that a live account stored again is
+        /// the live account's: it stays, and has its 7 days.
+        #[tokio::test]
+        async fn an_envelope_another_account_stored_again_stays() {
+            // Its index record too, or a publish still in flight.
+            for indexed in [true, false] {
+                let m = bucket();
+                m.set_now(NOW - 2 * VERIFY_AFTER);
+                let hash = envelope(&m, U, b"doc");
+                put(
+                    &m,
+                    &envelope_key(&hash),
+                    json!({"hash": hash, "owner": U, "supersededAt": 1, "source": "observed",
+                           "state": "deleted", "deletedAt": NOW - 2 * VERIFY_AFTER}),
+                );
+                let document = format!("catalog-documents/{hash}");
+                m.insert_with_owner(&document, "doc", U2);
+                let index = format!("catalog-indexes/{hash}");
+                if indexed {
+                    put(&m, &index, index_record(U2, &[]));
+                } else {
+                    m.delete_current(&index);
+                }
+                for (run, there) in [(0, true), (1, true), (7, true), (8, false)] {
+                    let now = NOW + run * 86_400;
+                    m.set_now(now);
+                    let report = sweep(&m, &deleted(), true, now).await;
+                    assert_eq!(report.failures, 0, "{report}");
+                    assert_eq!(!gone(&m, &document).await, there, "day {run}: {report}");
+                    let line = format!("stored by another account envelope {hash}");
+                    assert_eq!(has(&report, &line), run == 0, "{report}");
+                }
+            }
+        }
+
+        /// The request for an envelope that came back names its owner, though
+        /// the tombstone didn't: a later run finds it by that to withdraw it.
+        #[tokio::test]
+        async fn a_returned_envelopes_request_names_its_owner() {
+            let m = bucket();
+            let hash = envelope(&m, U, b"doc");
+            put(
+                &m,
+                &envelope_key(&hash),
+                json!({"hash": hash, "supersededAt": 1, "source": "transition",
+                       "state": "deleted", "deletedAt": NOW}),
+            );
+            put(
+                &m,
+                &format!("moderation/blocks/{hash}"),
+                json!({"hash": hash, "reason": "r", "by": "op", "at": 1}),
+            );
+            sweep(&m, &deleted(), true, NOW).await;
+            let r: EnvelopeRequest = record(&m, &envelope_key(&hash)).await;
+            assert_eq!(
+                (r.state, r.owner.as_deref(), r.account_deleted),
+                (State::Pending, Some(U), true)
+            );
         }
 
         /// Only the deleted account's returned envelope is asked for again.

@@ -9,7 +9,7 @@
 //! No row and any error are never read as deleted: the first keeps the
 //! files and is reported, the second stops the run.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -23,11 +23,11 @@ use super::due::envelope_owner;
 use super::operator::deletes;
 use super::snapshot::{self, Requests, Snapshot};
 use super::{
-    OperatorRequest, Scope, State, SubjectRequest, TRANSITIONS, envelope_key, operator_key,
-    subject_key,
+    DOCUMENTS, OperatorRequest, Scope, State, SubjectRequest, TRANSITIONS, envelope_key,
+    operator_key, subject_key,
 };
 use crate::catalog_scan::POINTERS;
-use crate::moderation::{canonical_subject, is_canonical_subject};
+use crate::moderation::{canonical_subject, is_canonical_subject, valid_subject};
 use crate::object_store::ObjectStore;
 
 /// The reason on the requests a deleted account's erasure writes.
@@ -170,6 +170,7 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
         let mut found = Vec::new();
         if let Some(accounts) = self.accounts {
             snapshot.once_published = once_published(self.store).await?;
+            snapshot.restored_by = restored_by(self.store, &snapshot).await?;
             for sub in holders(&snapshot) {
                 let account = accounts.account(&sub).await?;
                 if let Account::Deleted(_) = account {
@@ -194,6 +195,7 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
     pub async fn again(&self) -> anyhow::Result<Snapshot> {
         let mut snapshot = snapshot::read(self.store).await?;
         if let Some(accounts) = self.accounts {
+            snapshot.restored_by = restored_by(self.store, &snapshot).await?;
             for sub in self.deleted.difference(&self.doubted()) {
                 if let Account::Deleted(_) = accounts.account(sub).await? {
                     snapshot.moderation.deleted.insert(sub.clone());
@@ -230,6 +232,41 @@ async fn once_published<O: ObjectStore>(store: &O) -> anyhow::Result<BTreeSet<St
     Ok(subjects)
 }
 
+/// [`Snapshot::restored_by`]. Only reads, and only for an envelope that has
+/// objects again after its deletion.
+async fn restored_by<O: ObjectStore>(
+    store: &O,
+    snapshot: &Snapshot,
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut owners = BTreeMap::new();
+    for (hash, r) in &snapshot.requests.envelopes {
+        if r.state == State::Deleted
+            && snapshot.envelope_objects.contains(hash)
+            && let Some(owner) = document_owner(store, hash).await?
+        {
+            owners.insert(hash.clone(), owner);
+        }
+    }
+    Ok(owners)
+}
+
+/// The owner, canonical, that catalog document `hash` names in its metadata.
+pub(super) async fn document_owner<O: ObjectStore>(
+    store: &O,
+    hash: &str,
+) -> anyhow::Result<Option<String>> {
+    let key = format!("{DOCUMENTS}{hash}");
+    let owner = store.head_owner(&key).await;
+    let Some(Some(owner)) = owner.with_context(|| format!("{key} unreadable"))? else {
+        return Ok(None);
+    };
+    anyhow::ensure!(
+        valid_subject(&owner),
+        "{key} unreadable: its owner {owner:?} is not a subject"
+    );
+    Ok(Some(canonical_subject(&owner).to_string()))
+}
+
 /// Every account the bucket holds anything of, canonical: the subjects of
 /// its pointers and transitions (old versions too), index records and owner
 /// records, and those deletion requests name.
@@ -256,7 +293,8 @@ fn holders(snapshot: &Snapshot) -> BTreeSet<String> {
 /// tombstone is asked for again: what is stored now came after it. Its
 /// envelopes need no new request: the sweep observes them once their
 /// pointer is going; one that came back after its deletion has its
-/// tombstone set pending again. How many recordings.
+/// tombstone set pending again, unless another account stored it. How many
+/// recordings.
 pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64) -> usize {
     let catalogs = &snapshot.catalogs;
     let mut hashes: BTreeSet<&String> = snapshot
@@ -305,7 +343,8 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
         requests.subjects.insert(sub.to_string(), r);
     }
     for r in requests.envelopes.values_mut() {
-        let ours = envelope_owner(r, catalogs) == Some(sub);
+        let stored_by = snapshot.restored_by.get(&r.hash).map(String::as_str);
+        let ours = stored_by.or_else(|| envelope_owner(r, catalogs)) == Some(sub);
         if ours && r.state == State::Deleted && snapshot.envelope_objects.contains(&r.hash) {
             (r.state, r.deleted_at) = (State::Pending, None);
             (r.owner, r.account_deleted) = (Some(sub.to_string()), true);
@@ -426,6 +465,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use super::asked as asked_for;
     use super::*;
     use aws_sdk_dynamodb::config::{BehaviorVersion, Credentials, Region, retry::RetryConfig};
     use axum::http::{HeaderMap, StatusCode};
@@ -463,6 +503,55 @@ mod tests {
         let mut seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         (answer, seen.remove(0))
+    }
+
+    /// Only the account's own marked, pending requests count, and are taken
+    /// back: another account's, an operator's and every tombstone stay.
+    #[test]
+    fn only_its_own_pending_marked_requests_count() {
+        let other = "650e8400-e29b-41d4-a716-446655440000";
+        let of = |sub: &str, state: &str, marked: bool| {
+            let mut requests = Requests::default();
+            let hash = "ab".repeat(32);
+            let mut body = json!({"hash": hash, "subject": sub, "owner": sub, "requestedAt": 1,
+                "supersededAt": 1, "reason": "r", "scope": "subject", "source": "observed",
+                "state": state, "accountDeleted": marked});
+            let object = body.as_object_mut().unwrap();
+            let only = |names: &[&str]| {
+                let mut kept = object.clone();
+                kept.retain(|k, _| {
+                    names.contains(&k.as_str()) || k == "state" || k == "accountDeleted"
+                });
+                Value::Object(kept)
+            };
+            let operator = only(&["hash", "subject", "requestedAt", "reason", "scope"]);
+            let subject = only(&["subject", "requestedAt", "reason"]);
+            let envelope = only(&["hash", "owner", "supersededAt", "source"]);
+            let key = (sub.to_string(), hash.clone());
+            requests
+                .operator
+                .insert(key, serde_json::from_value(operator).unwrap());
+            requests
+                .subjects
+                .insert(sub.to_string(), serde_json::from_value(subject).unwrap());
+            requests
+                .envelopes
+                .insert(hash, serde_json::from_value(envelope).unwrap());
+            requests
+        };
+        for (sub, state, marked) in [
+            (U, "pending", true),
+            (U, "pending", false),
+            (U, "deleted", true),
+            (other, "pending", true),
+        ] {
+            let mut requests = of(sub, state, marked);
+            let before = requests.clone();
+            let ours = (sub, state, marked) == (U, "pending", true);
+            assert_eq!(asked_for(&requests, U), ours, "{sub} {state} {marked}");
+            assert_eq!(withdraw(&mut requests, U).len(), if ours { 3 } else { 0 });
+            assert_eq!(requests == before, !ours);
+        }
     }
 
     /// The role is granted exactly this read: `GetItem`, these

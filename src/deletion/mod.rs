@@ -152,7 +152,7 @@ pub struct EnvelopeRequest {
     pub state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<i64>,
-    /// Set pending again by the account check, for an account identity
+    /// Asked for, or set pending again, because its owner's account read
     /// deleted (`accounts`): due only while the account reads deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_deleted: bool,

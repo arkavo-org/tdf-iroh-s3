@@ -287,14 +287,16 @@ async fn the_sweep_erases_a_deleted_accounts_recording() {
 }
 
 /// A table that says deleted, then live, fails the command, though the run
-/// finishes: the job's alarm is for a failed run.
+/// finishes, a dry run too: the job's alarm is for a failed run.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_that_contradicts_itself_fails_the_command() {
     let table = "[deletion]\naccounts_table = \"unsure\"\n";
-    let (ok, stdout, stderr, cloud) = sweep_deletions(table, &["--delete"]).await;
-    assert!(!ok, "{stdout}{stderr}");
-    assert!(stdout.contains(" 0 failed\n"), "it finished: {stdout}");
-    assert!(cloud.objects.contains_key(&format!("blobs/{HASH}")));
+    for args in [&[][..], &["--delete"]] {
+        let (ok, stdout, stderr, cloud) = sweep_deletions(table, args).await;
+        assert!(!ok, "{args:?}: {stdout}{stderr}");
+        assert!(stdout.contains(" 0 failed\n"), "it finished: {stdout}");
+        assert!(cloud.objects.contains_key(&format!("blobs/{HASH}")));
+    }
 }
 
 /// Without the section the check is off, and the report says so, wherever
