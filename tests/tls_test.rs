@@ -169,10 +169,12 @@ async fn https_takes_large_headers_over_h2() {
                 "authorization",
                 format!("Bearer {}", "a".repeat(bearer_bytes)),
             )
-            .header("x-entity-token", "b".repeat(2048))
+            .header("x-entity-token", "b".repeat(64 * 1024))
             .send()
     };
-    let r = send(48 * 1024).await.expect("a 48 KiB bearer is accepted");
+    let r = send(64 * 1024)
+        .await
+        .expect("two 64 KiB tokens are accepted");
     assert_eq!(r.version(), reqwest::Version::HTTP_2);
     assert_eq!(r.status(), reqwest::StatusCode::OK);
     let over = send(MAX_HEADER_LIST_BYTES as usize).await;
