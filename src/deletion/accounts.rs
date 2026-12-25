@@ -10,6 +10,7 @@
 //! files and is reported, the second stops the run.
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use anyhow::Context;
 use aws_sdk_dynamodb::Client;
@@ -17,12 +18,21 @@ use aws_sdk_dynamodb::error::ProvideErrorMetadata;
 use aws_sdk_dynamodb::types::AttributeValue;
 use futures::future::BoxFuture;
 
-use super::due::envelope_owner;
+use super::due::{all_lifted, envelope_owner};
 use super::operator::deletes;
 use super::snapshot::{self, Requests, Snapshot};
-use super::{OperatorRequest, Scope, State, SubjectRequest};
+use super::{
+    OperatorRequest, Scope, State, SubjectRequest, TRANSITIONS, operator_key, subject_key,
+};
+use crate::catalog_scan::POINTERS;
 use crate::moderation::canonical_subject;
 use crate::object_store::ObjectStore;
+
+/// The reason on the requests a deleted account's erasure writes.
+const REASON: &str = "account deleted";
+
+/// How long one lookup may take, its retries included.
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 const USER_ID: &str = "user_id";
 const DELETED_AT: &str = "deleted_at";
@@ -61,6 +71,11 @@ impl AccountTable {
     pub async fn connect(region: &str, table: &str) -> Self {
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .region(aws_sdk_dynamodb::config::Region::new(region.to_string()))
+            .timeout_config(
+                aws_sdk_dynamodb::config::timeout::TimeoutConfig::builder()
+                    .operation_timeout(LOOKUP_TIMEOUT)
+                    .build(),
+            )
             .load()
             .await;
         Self::new(Client::new(&config), table)
@@ -144,6 +159,7 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
         let mut snapshot = snapshot::read(self.store).await?;
         let mut found = Vec::new();
         if let Some(accounts) = self.accounts {
+            snapshot.once_published = once_published(self.store).await?;
             for sub in holders(&snapshot) {
                 let account = accounts.account(&sub).await?;
                 if let Account::Deleted(_) = account {
@@ -151,6 +167,13 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
                 }
                 found.push((sub, account));
             }
+            let unknown = |(_, account): &(String, Account)| *account == Account::NoRecord;
+            anyhow::ensure!(
+                found.is_empty() || !found.iter().all(unknown),
+                "none of the {} accounts with stored files has a row in the account table: \
+                 is [deletion] accounts_table the right one?",
+                found.len()
+            );
         }
         snapshot.moderation.deleted = self.deleted.iter().cloned().collect();
         Ok((snapshot, found))
@@ -171,15 +194,33 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
     }
 }
 
+/// Whose catalog was ever published, canonical, by every version still
+/// stored of a pointer or a transition: a delete marker hides an object from
+/// the snapshot, not its versions from the bucket.
+async fn once_published<O: ObjectStore>(store: &O) -> anyhow::Result<BTreeSet<String>> {
+    let mut subjects = BTreeSet::new();
+    for prefix in [POINTERS, TRANSITIONS] {
+        let listed = store
+            .list_versions(prefix)
+            .await
+            .with_context(|| format!("listing the versions under {prefix}"))?;
+        for v in &listed {
+            let name = v.key.strip_prefix(prefix).unwrap_or(&v.key);
+            let name = name.split('/').next().unwrap_or(name);
+            subjects.insert(canonical_subject(name).to_string());
+        }
+    }
+    Ok(subjects)
+}
+
 /// Every account the bucket holds anything of, canonical: the subjects of
-/// its pointers, transitions, index records and owner records, and those
-/// deletion requests name.
+/// its pointers and transitions (old versions too), index records and owner
+/// records, and those deletion requests name.
 fn holders(snapshot: &Snapshot) -> BTreeSet<String> {
     let requests = &snapshot.requests;
-    let pointers = snapshot.catalogs.pointers.iter().map(|p| &p.subject);
-    pointers
+    let published = snapshot.once_published.iter();
+    published
         .chain(snapshot.catalogs.indexes.values().map(|i| &i.owner))
-        .chain(snapshot.transitions.values().map(|t| &t.subject))
         .chain(snapshot.owners.values())
         .chain(requests.recordings.keys().map(|(sub, _)| sub))
         .chain(requests.operator.keys().map(|(sub, _)| sub))
@@ -193,11 +234,10 @@ fn holders(snapshot: &Snapshot) -> BTreeSet<String> {
 /// in `snapshot` to go: a scope-`subject` request for each recording its
 /// owner record gives `sub`, and each its catalog lists that has no owner
 /// record (kept for that, and so reported); and a `subjects/` request while
-/// it has a pointer or a transition. A tombstone is asked for again: what
+/// it has any version of a pointer or a transition. A tombstone is asked for again: what
 /// is stored now came after it. Its envelopes need no new request: the
 /// sweep observes them once their pointer is going. How many recordings.
 pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64) -> usize {
-    const REASON: &str = "account deleted";
     let catalogs = &snapshot.catalogs;
     let mut hashes: BTreeSet<&String> = snapshot
         .owners
@@ -205,16 +245,11 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
         .filter(|(_, owner)| *owner == sub)
         .map(|(hash, _)| hash)
         .collect();
-    let mut published = false;
     for p in catalogs.pointers.iter().filter(|p| p.subject == sub) {
-        published = true;
         let listed = catalogs.live_hashes(p).into_iter().flatten();
         hashes.extend(listed.filter(|hash| !snapshot.owners.contains_key(*hash)));
     }
-    published |= snapshot
-        .transitions
-        .values()
-        .any(|t| canonical_subject(&t.subject) == sub);
+    let published = snapshot.once_published.contains(sub);
 
     for hash in &hashes {
         let key = (sub.to_string(), hash.to_string());
@@ -254,6 +289,33 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
         }
     }
     hashes.len()
+}
+
+/// Take back, from `requests`, what [`request`] asked for in an earlier run
+/// for `sub`, which reads live now: the pending requests with its reason,
+/// unless `sub`'s catalog block and suspension stand (then they may be an
+/// operator's, and are due either way). The keys of their records.
+///
+/// Identity never undoes a deletion, so this is the trace of a run that read
+/// the wrong table.
+pub fn withdraw(snapshot: &Snapshot, requests: &mut Requests, sub: &str) -> Vec<String> {
+    if all_lifted(&snapshot.moderation, sub).is_none() {
+        return Vec::new();
+    }
+    let mut keys = Vec::new();
+    requests.operator.retain(|(owner, hash), r| {
+        let ours = owner == sub && r.reason == REASON && r.state == State::Pending;
+        if ours {
+            keys.push(operator_key(owner, hash));
+        }
+        !ours
+    });
+    let subject = requests.subjects.get(sub);
+    if subject.is_some_and(|r| r.reason == REASON && r.state == State::Pending) {
+        requests.subjects.remove(sub);
+        keys.push(subject_key(sub));
+    }
+    keys
 }
 
 #[cfg(test)]

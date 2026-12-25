@@ -46,6 +46,10 @@ pub struct Snapshot {
     /// Every catalog hash with an object under `catalog-documents/`,
     /// `catalog-outboards/` or `catalog-indexes/`.
     pub envelope_objects: BTreeSet<String>,
+    /// Whose catalog was ever published, by the versions still stored
+    /// ([`super::accounts::Reader::first`] fills it, when it looks accounts
+    /// up).
+    pub once_published: BTreeSet<String>,
 }
 
 /// Every deletion request, by the names in its key.
@@ -110,6 +114,7 @@ pub async fn read<O: ObjectStore>(store: &O) -> anyhow::Result<Snapshot> {
         moderation,
         owners,
         envelope_objects,
+        once_published: BTreeSet::new(),
     })
 }
 

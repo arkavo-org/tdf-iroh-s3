@@ -35,7 +35,7 @@ Today the node never deletes anything a creator published. Hiding a recording re
 
 - Deleting the pointer or the current (possibly empty) envelope when a creator deletes their account through Creator. Nothing tells the node an account was deleted.
 - Recordings pushed but never listed, outside the operator path. Leftovers of removed features other than envelopes (`/1` tags, `catalog-index/`, `campaign-creators/`).
-- A scheduled, automatic sweep. The operator runs it, at least weekly.
+- A scheduled, automatic sweep. The operator runs it, at least weekly. *(Updated 2026-12-25: scheduled daily, outside the node.)*
 - Copies outside the node: what viewers or iroh peers already fetched, the KAS, identity, CloudWatch logs.
 
 ## Anti-goals
@@ -238,7 +238,7 @@ A drop's clock is the time of the `PUT` that dropped the entry, recorded in its 
 
 ### Operations
 
-- **Lifecycle rule** (devsecops' proposal, Paul applies): bucket-wide `NoncurrentVersionExpiration` 7 days and `ExpiredObjectDeleteMarker`, keeping the `moderation/sessions/` rule, so overwrites (old pointers, manifests) don't keep old versions forever.
+- **Lifecycle rule** (devsecops' proposal, Paul applies): bucket-wide `NoncurrentVersionExpiration` 7 days and `ExpiredObjectDeleteMarker`, keeping the `moderation/sessions/` rule, so overwrites (old pointers, manifests) don't keep old versions forever. *(Updated 2026-12-25: not applied, by decision.)*
 - **Instance role:** `s3:PutObject` on `catalog-transitions/*`, and `s3:GetObject` there for a resend that finds its transition stored (updated 2026-11-14); conditional creates on `moderation/publishers/*`.
 - **Operator credentials:** `s3:ListBucket`, `s3:ListBucketVersions`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`, `s3:DeleteObjectVersion`.
 
@@ -262,9 +262,9 @@ Also in the contract: pointer `/2` and `indexHash` with the vectors; ownership (
 
 ## Known gaps (accepted)
 
-- After account deletion through Creator, the current pointer and the empty envelope stay. *(Updated 2026-12-24: the sweep deletes the pointer's earlier versions once the catalog has been empty for 7 days.)*
+- After account deletion through Creator, the pointer and the empty envelope stay. *(Updated 2026-12-25: the sweep erases both when `[deletion] accounts_table` is set.)*
 - A creator whose catalog reads 404 (pre-envelope pointer, blocked envelope, catalog block, `hideCatalog`) gets no requests from an empty-catalog publish; Creator skips it on 404. Operator path on request.
-- An account deleted without emptying its catalog keeps owning its recordings, so a new account can't push the same files until an operator runs `release-owner` or `request-deletion`.
+- An account deleted without emptying its catalog keeps owning its recordings, so a new account can't push the same files until an operator runs `release-owner` or `request-deletion`. *(Updated 2026-12-25: or until the sweep erases them, when `[deletion] accounts_table` is set.)*
 - ~~A catalog-blocked creator who isn't suspended gets 412 on `If-None-Match: *` (`PUT` preconditions ignore the owner's hide). Pre-existing, separate fix.~~ *Superseded (2026-11-14): `PUT`'s preconditions now see what `GET` serves, the owner's hide included, so such a creator publishes with `If-None-Match: *` after `GET`'s 404. The catalog stays hidden, and the publish drops nothing (3.1).*
 - Recordings hidden before this ships stay stored, also after their creator deletes their account.
 - A Hide from a Mac without the archive can be undone only within the 7 days.

@@ -261,13 +261,12 @@ async fn release_owner(config: &Config, hash: &str, subject: &str, reason: &str)
 /// failed, or when the run aborts: then the lines of what it did until
 /// then, without counts, and the error chain on stderr.
 async fn sweep_deletions(config: &Config, delete: bool) -> Result<()> {
-    let table = config.deletion.accounts_table.trim();
-    let accounts = match table {
-        "" => {
-            tracing::warn!("[deletion] accounts_table is unset: deleted accounts aren't looked up");
+    let accounts = match &config.deletion {
+        None => {
+            tracing::warn!("No [deletion] accounts_table: deleted accounts aren't looked up");
             None
         }
-        table => Some(AccountTable::connect(&config.s3.region, table).await),
+        Some(d) => Some(AccountTable::connect(&config.s3.region, &d.accounts_table).await),
     };
     let accounts = accounts.as_ref().map(|a| a as &dyn Accounts);
     // A dry run writes nothing, and takes no lease.
@@ -380,6 +379,9 @@ async fn main() -> Result<()> {
     let config = Config::from_file(&cli.config)?;
     info!("Config loaded from {:?}", cli.config);
     info!("S3: {}:{}", config.s3.bucket, config.s3.region);
+    if let Some(Command::SweepDeletions { .. }) = cli.command {
+        tdf_iroh_s3::config::refuse_unknown_sections(&cli.config)?;
+    }
     match cli.command {
         Some(Command::ClaimOwners { write }) => return claim_owners(&config, write).await,
         Some(Command::ReleaseOwner {

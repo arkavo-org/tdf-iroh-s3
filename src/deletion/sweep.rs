@@ -38,12 +38,7 @@
 //!    requests' records, writing no tombstone (`closed <id>`). A write
 //!    meanwhile keeps them, and a push whose owner record names the
 //!    requester restarts the grace next run. A dry run reports these too,
-//!    from its listing alone;
-//! 5. the old versions of each pointer whose catalog has been empty for
-//!    `GRACE` ([`old_pointers`]): an account deleted through Creator
-//!    leaves an empty catalog, and its pointer's key and its earlier
-//!    versions name the account. The current pointer stays. A dry run
-//!    reports these too.
+//!    from its listing alone.
 //!
 //! Then, in both modes, it verifies each tombstone at least
 //! [`VERIFY_AFTER`] old ([`verify_tombstones`], spec 3.4 step 7): it
@@ -79,7 +74,6 @@ use super::{
     VERIFY_AFTER, envelope_key, operator_key, recording_key, subject_key,
 };
 use crate::catalog_scan::{Catalogs, INDEXES, POINTERS};
-use crate::catalogs_v2_api::stored_pointer;
 use crate::moderation::{canonical_subject, valid_subject};
 use crate::object_store::{ObjectStore, VersionInfo};
 
@@ -110,10 +104,6 @@ const POINTER_NAMES_IT: &str = "a pointer still names it";
 
 /// Why an item is deferred: its requester's catalog moved.
 const CATALOG_CHANGED: &str = "catalog changed";
-
-/// Why an emptied catalog's old pointers are kept: its owner has an active
-/// catalog block or `hideCatalog` suspension, as for an envelope.
-const OWNER_HIDDEN: &str = "owner hidden";
 
 /// Why a tombstone is forgotten with its objects kept (spec 3.4 step 7):
 /// one was written more than [`VERIFY_AFTER`] after the delete; the
@@ -159,10 +149,6 @@ pub struct Report {
     /// (`would close <id>`), counted apart, or `failed <id>: <error>` for
     /// each recording whose requests [`close`] closed, by id: a request it
     /// closed, even one before a failure, isn't reported kept;
-    /// then one line per pointer with old versions to delete
-    /// ([`old_pointers`]): `deleted <n> old versions of pointer <sub>`
-    /// (`would delete …`), or `kept`, `deferred` or `failed old versions of
-    /// pointer <sub>: <why>`, each counted as one item;
     /// then one line per tombstoned item verified, in the same order (`verified
     /// <id>`, `fresh <id>`, `listed again <id>`, `current again <id>`,
     /// `recreated <id>`, `kept <id>: <why>`, `failed <id>: <error>`; in a
@@ -216,6 +202,14 @@ impl Report {
     fn account_deleted(&mut self, sub: &str, at: i64, recordings: usize) {
         self.lines.push(format!(
             "account {sub}: deleted (deletedAt {at}), {recordings} recordings"
+        ));
+    }
+
+    /// An account that reads live again, whose [`accounts::request`]s are
+    /// taken back: not counted.
+    fn withdrawn(&mut self, sub: &str, requests: usize) {
+        self.lines.push(format!(
+            "account {sub}: live, {requests} deletion requests withdrawn"
         ));
     }
 
@@ -354,9 +348,16 @@ async fn run<O: ObjectStore>(
     let (snapshot, accounts) = reader.first().await?;
     let reader = &*reader;
     let mut fold = fold::fold(&snapshot, now);
+    let mut withdrawn = Vec::new();
     for (sub, account) in &accounts {
         match account {
-            Account::Live => {}
+            Account::Live => {
+                let keys = accounts::withdraw(&snapshot, &mut fold.requests, sub);
+                if !keys.is_empty() {
+                    report.withdrawn(sub, keys.len());
+                    withdrawn.extend(keys);
+                }
+            }
             Account::NoRecord => report.kept(&format!("account {sub}"), NO_ACCOUNT_RECORD),
             Account::Deleted(at) => {
                 let recordings = accounts::request(&snapshot, &mut fold.requests, sub, now);
@@ -381,6 +382,9 @@ async fn run<O: ObjectStore>(
     let mut closed = BTreeSet::new();
     if delete {
         write_fold(store, &snapshot.requests, &fold).await?;
+        for key in &withdrawn {
+            delete_record(store, key).await?;
+        }
         for key in &fold.lost {
             delete_record(store, key).await?;
             report.lost(key);
@@ -394,7 +398,6 @@ async fn run<O: ObjectStore>(
         for item in &decision.unowned {
             closed.extend(close(reader, item, &baseline, now, report).await?);
         }
-        old_pointers(reader, None, now, report).await?;
     } else {
         for key in &fold.lost {
             report.lost(key);
@@ -438,7 +441,6 @@ async fn run<O: ObjectStore>(
                 closed.extend(request_ids(&requests, item));
             }
         }
-        old_pointers(reader, Some(&snapshot), now, report).await?;
     }
     verify_tombstones(
         reader,
@@ -744,107 +746,6 @@ async fn list_candidates<O: ObjectStore>(store: &O, item: &Item) -> anyhow::Resu
     Ok(listed)
 }
 
-/// Delete the old versions of each pointer whose catalog has been empty
-/// for [`GRACE`], measured from the current version's write time. The
-/// current version always stays: the node reads it, and only an operator's
-/// `request-deletion --all` deletes a pointer.
-///
-/// An empty catalog is what Creator publishes before it deletes an account,
-/// and all the node sees of the deletion. It can also be a creator's who
-/// hid everything; they lose only pointers no reader can fetch, to
-/// catalogs this sweep deletes too.
-///
-/// Kept: a catalog that lists anything, or whose index is unknown (a `/1`
-/// pointer from before envelopes); a hidden owner's ([`OWNER_HIDDEN`]); and
-/// a subject's with a `subjects/` request, or a deleted account's, whose
-/// own delete and verification take every version.
-///
-/// With `dry` (the run's first read), reports what it would delete.
-/// Otherwise it lists every pointer's versions, then reads everything
-/// again to judge them, and deletes only versions it listed, so a publish
-/// since is never touched. An empty catalog whose pointer moved since the
-/// listing is deferred. `Err` only when a read or listing fails.
-async fn old_pointers<O: ObjectStore>(
-    reader: &Reader<'_, O>,
-    dry: Option<&Snapshot>,
-    now: i64,
-    report: &mut Report,
-) -> anyhow::Result<()> {
-    let store = reader.store;
-    let mut listed: BTreeMap<String, Vec<VersionInfo>> = BTreeMap::new();
-    for v in list_versions(store, POINTERS).await? {
-        listed.entry(v.key.clone()).or_default().push(v);
-    }
-    listed.retain(|_, versions| versions.len() > 1);
-    if listed.is_empty() {
-        return Ok(());
-    }
-    let read;
-    let fresh = match dry {
-        Some(first) => first,
-        None => {
-            read = reader.again().await.context("re-checking old pointers")?;
-            &read
-        }
-    };
-    for p in &fresh.catalogs.pointers {
-        let Some(versions) = listed.get(&p.key) else {
-            continue;
-        };
-        let empty = fresh
-            .catalogs
-            .live_hashes(p)
-            .is_some_and(BTreeSet::is_empty);
-        let going = fresh.requests.subjects.contains_key(&p.subject)
-            || fresh.moderation.deleted.contains(&p.subject);
-        if !empty || going {
-            continue;
-        }
-        let id = format!(
-            "old versions of pointer {}",
-            p.key.strip_prefix(POINTERS).unwrap_or(&p.key)
-        );
-        // The current version, if it was listed and is the pointer judged.
-        let stored = store
-            .get_versioned(&p.key)
-            .await
-            .with_context(|| format!("{} unreadable", p.key))?;
-        let mut current = None;
-        if let Some((body, version)) = stored {
-            let pointer = stored_pointer(&body).with_context(|| format!("{} unreadable", p.key))?;
-            if pointer.digest == p.digest {
-                current = versions.iter().find(|v| v.version_id == version);
-            }
-        }
-        let Some(current) = current else {
-            report.deferred(&id);
-            continue;
-        };
-        if current.modified > now.saturating_sub(GRACE) {
-            continue;
-        }
-        if fresh.moderation.hidden.contains(&p.subject) {
-            report.kept(&id, OWNER_HIDDEN);
-            continue;
-        }
-        let old: Vec<String> = versions
-            .iter()
-            .filter(|v| v.version_id != current.version_id)
-            .map(|v| v.version_id.clone())
-            .collect();
-        let what = format!("{} {id}", old.len());
-        if dry.is_some() {
-            report.deleted(&what);
-            continue;
-        }
-        match store.delete_versions(&p.key, &old).await {
-            Ok(_) => report.deleted(&what),
-            Err(e) => report.failed(&id, &e),
-        }
-    }
-    Ok(())
-}
-
 /// The keys a due item may delete that are known before the fresh read: a
 /// recording's and an envelope's objects, a subject's pointer keys in
 /// both forms ([`spellings`]).
@@ -889,22 +790,34 @@ fn spellings(sub: &str) -> Vec<String> {
 /// that hasn't moved a pointer yet (one that has defers the subject). Its
 /// pointer, landing later, is a late pointer the tombstone's verification
 /// deletes again.
+///
+/// A deleted account's pointers go even when a delete marker hides them
+/// from the fresh read.
 fn due_keys(item: &Item, fresh: &Snapshot, view: &View, listed: &[VersionInfo]) -> Vec<String> {
     match item {
         Item::Subject(sub) => {
-            let pointers = fresh
+            let mut pointers: BTreeSet<String> = fresh
                 .catalogs
                 .pointers
                 .iter()
                 .filter(|p| view.s.contains(&p.key) && canonical_subject(&p.subject) == sub)
-                .map(|p| p.key.clone());
+                .map(|p| p.key.clone())
+                .collect();
+            if fresh.moderation.deleted.contains(sub) {
+                let names = candidate_keys(item);
+                let stored = listed.iter().map(|v| &v.key);
+                pointers.extend(stored.filter(|key| names.contains(key)).cloned());
+            }
             let prefixes = transition_prefixes(sub);
             let transitions: BTreeSet<&String> = listed
                 .iter()
                 .map(|v| &v.key)
                 .filter(|key| prefixes.iter().any(|p| key.starts_with(p)))
                 .collect();
-            pointers.chain(transitions.into_iter().cloned()).collect()
+            pointers
+                .into_iter()
+                .chain(transitions.into_iter().cloned())
+                .collect()
         }
         item => object_keys(item),
     }
@@ -2240,186 +2153,6 @@ mod tests {
         assert_eq!(r.state, State::Deleted);
         assert_eq!(r.deleted_at, Some(NOW));
         assert_eq!(r.requested_at, NOW - GRACE, "otherwise unchanged");
-    }
-
-    fn pointer_of(name: &str) -> String {
-        format!("catalog-pointers/{name}")
-    }
-
-    /// `sub` published a catalog listing a recording, one listing another,
-    /// then an empty one at `emptied`: three pointer versions. No
-    /// transitions: an earlier run folded them.
-    fn emptied(m: &MemObjects, sub: &str, emptied: i64) {
-        let now = m.now();
-        for (seq, payloads, at) in [
-            (1, vec![h("a1")], emptied - 2 * GRACE),
-            (2, vec![h("a2")], emptied - GRACE),
-            (3, vec![], emptied),
-        ] {
-            m.set_now(at);
-            let payloads: Vec<&str> = payloads.iter().map(String::as_str).collect();
-            publish_2(m, sub, seq, format!("{sub} {seq}").as_bytes(), &payloads);
-        }
-        m.set_now(now);
-    }
-
-    async fn pointer_versions(m: &MemObjects, name: &str) -> Vec<String> {
-        let key = pointer_of(name);
-        let listed = m.list_versions(&key).await.unwrap();
-        listed
-            .into_iter()
-            .filter(|v| v.key == key)
-            .map(|v| v.version_id)
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn a_catalog_emptied_a_grace_ago_loses_its_old_pointers() {
-        let m = bucket();
-        emptied(&m, U, NOW - GRACE);
-        emptied(&m, &arkavo(U2), NOW - GRACE);
-        let before = versions(&m).await;
-        let current = m.get(&pointer_of(U)).await.unwrap();
-        let newest = pointer_versions(&m, U).await[0].clone();
-        let line = |verb: &str, name: &str| format!("{verb} 2 old versions of pointer {name}");
-
-        let dry = sweep(&m, false, NOW).await.unwrap();
-        assert!(has(&dry, &line("would delete", U)), "{dry}");
-        assert!(has(&dry, &line("would delete", &arkavo(U2))), "{dry}");
-        assert_eq!(versions(&m).await, before, "a dry run writes nothing");
-
-        let report = sweep(&m, true, NOW).await.unwrap();
-        assert!(has(&report, &line("deleted", U)), "{report}");
-        assert!(has(&report, &line("deleted", &arkavo(U2))), "{report}");
-        assert_eq!(report.failures, 0);
-        assert_eq!(pointer_versions(&m, U).await, [newest]);
-        assert_eq!(m.get(&pointer_of(U)).await.unwrap(), current);
-        assert_eq!(pointer_versions(&m, &arkavo(U2)).await.len(), 1);
-
-        let again = sweep(&m, true, NOW).await.unwrap();
-        assert!(!again.to_string().contains("old version"), "{again}");
-    }
-
-    #[tokio::test]
-    async fn old_pointers_stay_while_the_catalog_lists_or_is_newly_emptied() {
-        let m = bucket();
-        // Emptied a second short of the grace.
-        emptied(&m, U, NOW - GRACE + 1);
-        // Still lists a recording, however old its pointers.
-        m.set_now(NOW - 3 * GRACE);
-        publish_2(&m, U2, 1, b"doc-1", &[]);
-        publish_2(&m, U2, 2, b"doc-2", &[&h("a3")]);
-        m.set_now(NOW);
-
-        let report = sweep(&m, true, NOW).await.unwrap();
-        assert!(!report.to_string().contains("old version"), "{report}");
-        assert_eq!(pointer_versions(&m, U).await.len(), 3);
-        assert_eq!(pointer_versions(&m, U2).await.len(), 2);
-    }
-
-    /// A `/1` pointer with no index record is from before envelopes: what
-    /// it lists is unknown, so it isn't empty.
-    #[tokio::test]
-    async fn old_pointers_stay_when_what_the_catalog_lists_is_unknown() {
-        let m = bucket();
-        m.set_now(NOW - 2 * GRACE);
-        for seq in [1, 2] {
-            put(&m, &pointer_of(U), bundle(U, seq, b"old", None));
-        }
-        m.set_now(NOW);
-        let report = sweep(&m, true, NOW).await.unwrap();
-        assert!(!report.to_string().contains("old version"), "{report}");
-        assert_eq!(pointer_versions(&m, U).await.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn a_hidden_owners_old_pointers_are_kept() {
-        let m = bucket();
-        emptied(&m, U, NOW - GRACE);
-        catalog_block(&m, U);
-        for delete in [false, true] {
-            let report = sweep(&m, delete, NOW).await.unwrap();
-            assert!(
-                has(
-                    &report,
-                    &format!("kept old versions of pointer {U}: owner hidden")
-                ),
-                "{report}"
-            );
-        }
-        assert_eq!(pointer_versions(&m, U).await.len(), 3);
-    }
-
-    /// Another publish after the versions were listed: nothing goes, the
-    /// version it replaced included.
-    #[tokio::test]
-    async fn a_publish_during_the_re_check_keeps_the_old_pointers() {
-        // It lists something again, or is empty again.
-        for (payloads, deferred) in [(vec!["a4".repeat(32)], false), (vec![], true)] {
-            let m = bucket();
-            emptied(&m, U, NOW - GRACE);
-            // The first read of the pointer is the run's first snapshot,
-            // the second the re-check's.
-            m.on_before_get(&pointer_of(U), move |m| {
-                m.on_before_get(&pointer_of(U), move |m| {
-                    let payloads: Vec<&str> = payloads.iter().map(String::as_str).collect();
-                    publish_2(m, U, 4, b"again", &payloads);
-                });
-            });
-            let report = sweep(&m, true, NOW).await.unwrap();
-            let line = format!("deferred old versions of pointer {U}: catalog changed");
-            assert_eq!(has(&report, &line), deferred, "{report}");
-            assert!(!report.to_string().contains("deleted 2 old"), "{report}");
-            assert_eq!(pointer_versions(&m, U).await.len(), 4);
-        }
-    }
-
-    /// An account an operator is deleting: its own item takes its pointers.
-    #[tokio::test]
-    async fn a_subject_being_deleted_is_left_to_its_request() {
-        let m = bucket();
-        emptied(&m, U, NOW - GRACE);
-        // The suspension is lifted, so the request is kept.
-        catalog_block(&m, U);
-        lift_suspension(&m, U);
-        subject_request(&m, U);
-        let report = sweep(&m, true, NOW).await.unwrap();
-        assert!(!report.to_string().contains("old version"), "{report}");
-        assert_eq!(pointer_versions(&m, U).await.len(), 3);
-    }
-
-    /// A publish after the re-check: only the versions judged go.
-    #[tokio::test]
-    async fn a_publish_during_the_delete_loses_nothing_newer() {
-        let m = bucket();
-        emptied(&m, U, NOW - GRACE);
-        let empty = pointer_versions(&m, U).await[0].clone();
-        m.on_before_delete(&pointer_of(U), |m| {
-            publish_2(m, U, 4, b"again", &[&"a4".repeat(32)]);
-        });
-        sweep(&m, true, NOW).await.unwrap();
-        let left = pointer_versions(&m, U).await;
-        assert_eq!(left.len(), 2, "the new pointer and the one it replaced");
-        assert_eq!(left[1], empty);
-    }
-
-    #[tokio::test]
-    async fn a_failed_old_pointer_delete_is_a_failure_and_the_next_run_retries() {
-        let m = bucket();
-        emptied(&m, U, NOW - GRACE);
-        emptied(&m, U2, NOW - GRACE);
-        m.fail_on(&pointer_of(U), Op::Delete);
-        let report = sweep(&m, true, NOW).await.unwrap();
-        assert_eq!(report.failures, 1, "{report}");
-        let failed = format!("failed old versions of pointer {U}: ");
-        assert!(
-            report.lines.iter().any(|l| l.starts_with(&failed)),
-            "{report}"
-        );
-        assert_eq!(pointer_versions(&m, U2).await.len(), 1, "the run goes on");
-
-        sweep(&m, true, NOW).await.unwrap();
-        assert_eq!(pointer_versions(&m, U).await.len(), 1);
     }
 
     #[tokio::test]
@@ -5836,7 +5569,8 @@ mod tests {
                 let m = bucket();
                 let ours = ours();
                 stored(&m, U, refs(&ours));
-                let accounts = FakeAccounts::new(&[(U, account)]);
+                stored(&m, U2, refs(&theirs()));
+                let accounts = FakeAccounts::new(&[(U, account), (U2, Account::Live)]);
                 let report = sweep(&m, &accounts, true, NOW).await;
                 assert_eq!(report.deleted, 0, "{account:?}: {report}");
                 assert_eq!(
@@ -5844,6 +5578,207 @@ mod tests {
                     account == Account::NoRecord,
                     "{report}"
                 );
+            }
+        }
+
+        fn pointer_of(name: &str) -> String {
+            format!("{POINTERS}{name}")
+        }
+
+        /// With no account table set, or for a live account, nothing goes
+        /// before its 7 days, and an emptied catalog's old pointer versions
+        /// never do.
+        #[tokio::test]
+        async fn a_live_accounts_old_pointers_stay() {
+            let live = FakeAccounts::new(&[(U, Account::Live)]);
+            for accounts in [None, Some(&live as &dyn Accounts)] {
+                let m = bucket();
+                m.set_now(NOW - 3 * GRACE);
+                publish_2(&m, U, 1, b"doc-1", &[&h("a1")]);
+                publish_2(&m, U, 2, b"doc-2", &[]);
+                m.set_now(NOW);
+                let pointers = m.list_versions(POINTERS).await.unwrap();
+                assert_eq!(pointers.len(), 2);
+                let report = super::super::sweep(&m, accounts, true, NOW).await.unwrap();
+                assert_eq!((report.deleted, report.failures), (0, 0), "{report}");
+                assert_eq!(m.list_versions(POINTERS).await.unwrap(), pointers);
+            }
+        }
+
+        /// A table that knows none of the accounts is the wrong table: the
+        /// run stops before it writes.
+        #[tokio::test]
+        async fn a_table_without_any_of_the_accounts_stops_the_run() {
+            let m = bucket();
+            stored(&m, U, refs(&ours()));
+            stored(&m, U2, refs(&theirs()));
+            let before = versions(&m).await;
+            let aborted = super::super::sweep(&m, Some(&FakeAccounts::new(&[])), true, NOW)
+                .await
+                .unwrap_err();
+            let error = format!("{:#}", aborted.error);
+            assert!(error.contains("none of the 2 accounts"), "{error}");
+            assert_eq!(versions(&m).await, before);
+        }
+
+        /// A bucket that holds nothing of anybody has nobody to look up.
+        #[tokio::test]
+        async fn an_empty_bucket_is_no_wrong_table() {
+            let m = MemObjects::default();
+            m.set_now(NOW);
+            let report = sweep(&m, &FakeAccounts::new(&[]), true, NOW).await;
+            assert_eq!((report.deleted, report.failures), (0, 0), "{report}");
+        }
+
+        /// What a delete marker hides is stored all the same: an account
+        /// with nothing else is found by its pointer's, or its transition's,
+        /// old versions, and they go.
+        #[tokio::test]
+        async fn versions_under_a_delete_marker_go_too() {
+            for hidden in [
+                pointer_of(U),
+                format!("{TRANSITIONS}{U}/{:020}-{}", 1, h("ee")),
+            ] {
+                let m = bucket();
+                stored(&m, U2, refs(&theirs()));
+                m.insert(&hidden, "{}");
+                m.delete_current(&hidden);
+                let accounts = deleted();
+                let dry = sweep(&m, &accounts, false, NOW).await;
+                assert!(has(&dry, &format!("would delete subject {U}")), "{dry}");
+                let report = sweep(&m, &accounts, true, NOW).await;
+                assert_eq!(report.failures, 0, "{report}");
+                let keys: Vec<String> = versions(&m).await.into_iter().map(|v| v.key).collect();
+                assert!(!keys.contains(&hidden), "{report}");
+            }
+        }
+
+        /// Beside a deleted account, a live creator whose block and
+        /// suspension were lifted keeps everything an operator had asked
+        /// for: only the deleted account's word stands in for them.
+        #[tokio::test]
+        async fn a_live_accounts_lifted_requests_release_nothing() {
+            let m = bucket();
+            stored(&m, U, refs(&ours()));
+            let theirs = theirs();
+            stored(&m, U2, refs(&theirs));
+            for hash in &theirs {
+                put(
+                    &m,
+                    &operator_key(U2, hash),
+                    json!({"hash": hash, "subject": U2, "requestedAt": 1, "reason": "asked",
+                           "scope": "subject", "state": "pending"}),
+                );
+            }
+            put(
+                &m,
+                &subject_key(U2),
+                json!({"subject": U2, "requestedAt": 1, "reason": "asked", "state": "pending"}),
+            );
+            let before = left(&m, U2, refs(&theirs)).await;
+            let report = sweep(&m, &deleted(), true, NOW).await;
+            assert_eq!(report.failures, 0, "{report}");
+            let mut now = left(&m, U2, refs(&theirs)).await;
+            now.extend(
+                before
+                    .iter()
+                    .filter(|k| k.starts_with(TRANSITIONS))
+                    .cloned(),
+            );
+            assert_eq!(now, before, "{report}");
+            // An operator's own requests stay on record.
+            assert!(m.get(&subject_key(U2)).await.unwrap().is_some());
+            for hash in &theirs {
+                assert!(m.get(&operator_key(U2, hash)).await.unwrap().is_some());
+            }
+        }
+
+        /// Requests an earlier run wrote for an account that reads live now
+        /// are withdrawn; an operator's, under a standing block, are not.
+        #[tokio::test]
+        async fn a_live_accounts_deletion_requests_are_withdrawn() {
+            for blocked in [false, true] {
+                let m = bucket();
+                let ours = ours();
+                stored(&m, U, refs(&ours));
+                let reason = "account deleted";
+                put(
+                    &m,
+                    &operator_key(U, &ours[0]),
+                    json!({"hash": ours[0], "subject": U, "requestedAt": 1, "reason": reason,
+                           "scope": "subject", "state": "pending"}),
+                );
+                put(
+                    &m,
+                    &subject_key(U),
+                    json!({"subject": U, "requestedAt": 1, "reason": reason, "state": "pending"}),
+                );
+                if blocked {
+                    block_and_suspend(&m, U);
+                }
+                let live = FakeAccounts::new(&[(U, Account::Live)]);
+                let line = format!("account {U}: live, 2 deletion requests withdrawn");
+                let dry = sweep(&m, &live, false, NOW).await;
+                assert_eq!(has(&dry, &line), !blocked, "{dry}");
+                assert!(m.get(&subject_key(U)).await.unwrap().is_some(), "a dry run");
+                let report = sweep(&m, &live, true, NOW).await;
+                assert_eq!(has(&report, &line), !blocked, "{report}");
+                if !blocked {
+                    assert_eq!(report.deleted, 0, "{report}");
+                    assert!(gone(&m, &subject_key(U)).await);
+                    assert!(gone(&m, &operator_key(U, &ours[0])).await);
+                }
+            }
+        }
+
+        /// Any one kind of record is enough for its account to be found.
+        #[tokio::test]
+        async fn every_kind_of_record_names_its_account() {
+            let hash = h("a1");
+            let whole = bucket();
+            stored(&whole, U, refs(&ours()));
+            let all = versions(&whole).await;
+            let one = |prefix: &str| {
+                all.iter()
+                    .map(|v| v.key.clone())
+                    .find(|k| k.starts_with(prefix))
+                    .unwrap_or_else(|| panic!("no {prefix}"))
+            };
+            let mut kinds: Vec<(String, String)> = Vec::new();
+            for prefix in [TRANSITIONS, "catalog-indexes/", "moderation/publishers/"] {
+                let key = one(prefix);
+                let body = whole.get(&key).await.unwrap().unwrap();
+                kinds.push((key, String::from_utf8(body.to_vec()).unwrap()));
+            }
+            kinds.push((
+                recording_key(U, &hash),
+                json!({"hash": hash, "subject": U, "requestedAt": NOW, "seq": 1, "state": "pending"})
+                    .to_string(),
+            ));
+            kinds.push((
+                operator_key(U, &hash),
+                json!({"hash": hash, "subject": U, "requestedAt": 1, "reason": "r",
+                       "scope": "subject", "state": "pending"})
+                .to_string(),
+            ));
+            kinds.push((
+                subject_key(U),
+                json!({"subject": U, "requestedAt": 1, "reason": "r", "state": "pending"})
+                    .to_string(),
+            ));
+            kinds.push((
+                envelope_key(&hash),
+                json!({"hash": hash, "owner": U, "supersededAt": NOW, "source": "observed",
+                       "state": "pending"})
+                .to_string(),
+            ));
+            for (key, body) in kinds {
+                let m = MemObjects::default();
+                m.set_now(NOW);
+                m.insert(&key, body);
+                let accounts = FakeAccounts::new(&[(U, Account::Live)]);
+                sweep(&m, &accounts, false, NOW).await;
+                assert_eq!(accounts.asked(), [U.to_string()], "{key}");
             }
         }
 

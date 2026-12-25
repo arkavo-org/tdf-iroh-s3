@@ -16,17 +16,17 @@ pub struct Config {
     pub catalog: CatalogConfig,
     #[serde(default)]
     pub publishing: PublishingConfig,
-    #[serde(default)]
-    pub deletion: DeletionConfig,
+    pub deletion: Option<DeletionConfig>,
 }
 
 /// What `sweep-deletions` reads besides the bucket. The node ignores it.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeletionConfig {
     /// Identity's DynamoDB account table, in the `[s3]` region: an account
-    /// it says is deleted has its files erased. Empty turns the check off.
-    #[serde(default)]
+    /// it says is deleted has its files erased. Without the section, the
+    /// check is off.
+    #[serde(deserialize_with = "not_blank")]
     pub accounts_table: String,
 }
 
@@ -448,6 +448,38 @@ fn default_http_bind_port() -> u16 {
     8090
 }
 
+/// A string that names something. A blank one is refused: it reads like a
+/// setting, and would turn off what it sets.
+fn not_blank<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let value = String::deserialize(d)?;
+    if value.trim().is_empty() {
+        return Err(serde::de::Error::custom("must not be blank"));
+    }
+    Ok(value.trim().to_string())
+}
+
+/// The sections [`Config`] reads.
+const SECTIONS: [&str; 7] = [
+    "iroh",
+    "s3",
+    "validation",
+    "http",
+    "catalog",
+    "publishing",
+    "deletion",
+];
+
+/// Refuse a config file with a top-level key [`Config`] doesn't read: a
+/// misspelt `[deletion]` would turn its check off unnoticed. For the sweep
+/// alone: the node ignores what it doesn't know.
+pub fn refuse_unknown_sections(path: &PathBuf) -> anyhow::Result<()> {
+    let file: toml::Table = toml::from_str(&std::fs::read_to_string(path)?)?;
+    match file.keys().find(|key| !SECTIONS.contains(&key.as_str())) {
+        Some(key) => anyhow::bail!("{}: unknown section [{key}]", path.display()),
+        None => Ok(()),
+    }
+}
+
 impl Config {
     pub fn from_file(path: &PathBuf) -> anyhow::Result<Self> {
         let contents = std::fs::read_to_string(path)?;
@@ -462,14 +494,52 @@ mod tests {
 
     const S3: &str = "[s3]\nbucket = \"b\"\nregion = \"us-east-1\"\n";
 
-    /// The check for deleted accounts is off unless a table is named, and a
-    /// misspelled key is refused rather than leaving it off unnoticed.
+    fn parse(rest: &str) -> Result<Config, toml::de::Error> {
+        toml::from_str(&format!("{S3}{rest}"))
+    }
+
+    /// The check for deleted accounts is off only without its section: a
+    /// blank or missing name, or a misspelt key, is refused.
     #[test]
-    fn the_accounts_table_is_named_or_the_check_is_off() {
-        let parse = |rest: &str| toml::from_str::<Config>(&format!("{S3}{rest}"));
-        assert_eq!(parse("").unwrap().deletion.accounts_table, "");
+    fn the_accounts_table_is_named_or_the_section_absent() {
+        assert!(parse("").unwrap().deletion.is_none());
         let named = parse("[deletion]\naccounts_table = \"t\"\n").unwrap();
-        assert_eq!(named.deletion.accounts_table, "t");
-        assert!(parse("[deletion]\naccount_table = \"t\"\n").is_err());
+        assert_eq!(named.deletion.unwrap().accounts_table, "t");
+        for wrong in [
+            "",
+            "accounts_table = \"\"",
+            "accounts_table = \" \"",
+            "account_table = \"t\"",
+        ] {
+            assert!(parse(&format!("[deletion]\n{wrong}\n")).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_misspelt_section_is_refused() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        let refused = |rest: &str| {
+            std::fs::write(&path, format!("{S3}{rest}")).unwrap();
+            refuse_unknown_sections(&path).map_err(|e| e.to_string())
+        };
+        let every: String = SECTIONS
+            .iter()
+            .filter(|s| **s != "s3")
+            .map(|s| format!("[{s}]\n"))
+            .collect();
+        assert_eq!(refused(&every), Ok(()));
+        let error = refused("[deletions]\naccounts_table = \"t\"\n").unwrap_err();
+        assert!(error.contains("unknown section [deletions]"), "{error}");
+        // A section added to `Config` must be added to `SECTIONS` too.
+        let Config {
+            iroh: _,
+            s3: _,
+            validation: _,
+            http: _,
+            catalog: _,
+            publishing: _,
+            deletion: _,
+        } = parse("").unwrap();
     }
 }
