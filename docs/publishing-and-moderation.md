@@ -35,7 +35,7 @@ The node always authenticates the publisher (the checks above, except the entitl
 2. each device presented in repeated `X-Entity-Token` headers (DeviceCheck CWTs: `aud` `arkavo:devicecheck`, bound to the person), sent with its CWT as `token` for the platform to verify (arkavo-rs#97). A device token that fails verification is 401 in `pdp`; in `shadow` it only means the decision service isn't asked (`Publish decision shadow: chain refused`); in `local` they are ignored;
 3. the environment (`[catalog.authz] environment_region`).
 
-At most 8 entities. The platform withholds the grant from a suspended account, and devices narrow it as its policy says.
+At most 4 entities: a request with more than two `X-Entity-Token` headers is 400 `at most 2 device tokens`. The platform withholds the grant from a suspended account, and devices narrow it as its policy says.
 
 With `[catalog.authz] protocol = "opentdf-v2"` the node asks the platform's `GetDecisionMultiResource` directly: action `publish` on the entitlement FQN (no resource type); the person as the token they presented, unchanged and alone (`arkavo_subject_token`), which the platform verifies itself (signature, issuer, `exp`, and an `aud` naming the platform); each device as its DeviceCheck CWT alone (`arkavo_device_token`), which the platform verifies and binds to the person by `iss` and `arkavo_account_id` (a device that doesn't bind denies the whole chain); the environment's `region`. `entity_mode` must be `claims`. A permit with a required obligation is a deny; a resource the platform leaves unanswered, or answers neither permit nor deny, is no decision (refused as unavailable), so a response the node can't read never reads as everyone denied. The shadow and failure log lines name no subject.
 

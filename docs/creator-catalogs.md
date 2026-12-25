@@ -115,7 +115,7 @@ The signature binds the index to the pointer, and so to the envelope's hash, but
 
 ## HTTP routes
 
-TLS terminates in front of the node. A request's headers, the `Authorization` CWT and every `X-Entity-Token` together, may be up to 128 KiB over HTTP/2; larger ones are refused before the node reads them. Every error body is `{"error":"<message>"}`, with two exceptions: the two owner refusals of `PUT /v2/catalogs/{sub}` add `contentIDs` (see [`PUT /v2/catalogs/{sub}`](#put-v2catalogssub-publish)), and on an ungated node `POST /publish/sessions` answers 404 with an empty body (see [Publishing a recording](#publishing-a-recording-creator)).
+TLS terminates in the node (`[http.tls]`). A request's headers, the `Authorization` CWT and every `X-Entity-Token` together, may be up to 256 KiB over HTTP/2; larger ones are refused before the node reads them. Every error body is `{"error":"<message>"}`, with two exceptions: the two owner refusals of `PUT /v2/catalogs/{sub}` add `contentIDs` (see [`PUT /v2/catalogs/{sub}`](#put-v2catalogssub-publish)), and on an ungated node `POST /publish/sessions` answers 404 with an empty body (see [Publishing a recording](#publishing-a-recording-creator)).
 
 ### `GET /catalog-documents/{hash}`: read a catalog
 
@@ -150,7 +150,7 @@ The lists below are complete. `invalid hash` and `storage unavailable` are this 
   - `"none"`: no account owns it, and its next push claims it. This doesn't say the recording is ingested; `GET /blobs/<hash>` does. A node with `[publishing] required = false` records no owners, so it always answers `"none"`.
 - **400:**
   - `invalid hash`: the hash isn't 64 lowercase hex characters. This is the only 400 the route adds, and it is checked after the token.
-  - *`pdp` only:* `too many entities`, a chain of more than 8 (the person, the `X-Entity-Token` devices and the node's environment).
+  - *`pdp` only:* `at most 2 device tokens`, a request with more than two `X-Entity-Token` headers.
 - **401:**
   - `missing bearer token`;
   - `invalid token`: the token doesn't verify (signature, expiry, issuer, `aud` other than `[publishing] audience`, or a lifetime, `exp - iat`, over 3600 s);
@@ -413,7 +413,7 @@ The node then writes, in this order: the index at `catalog-indexes/<blake3>` (ne
 The request needs `Authorization: Bearer <Arkavo CWT>`, checked before anything else, so a caller without one learns nothing about which creators have a catalog: 401 `token required` without it, 401 `invalid token` when it doesn't verify or its `aud` doesn't name `[catalog.authz] reader_audience` (default `https://platform.arkavo.net`; `""` disables the check). Then the node asks the platform's decision service (`[catalog.authz]`) whether the token's subject may open the envelope's one attribute: action `read`, one resource of type `catalog_item` whose id is the catalog's hash and whose `attribute_value_fqns` is that attribute, with the `X-Entity-Token` devices and the node's environment in the chain. An operator's service CWT, admitted as the moderation API admits one (`client:<id>` with role `service-account`, `aud` naming the client, and the client in `[publishing] operator_client_ids`), skips the audience check and the decision.
 
 - **200:** the stored bundle JSON, with `ETag: "<seq>"` and `Cache-Control: private, max-age=300`: it is decided per reader, so only the caller reuses it. A publisher reads past caches, and sends the `ETag` back as `If-Match`.
-- **400:** `invalid subject`; `too many entities` for a chain over 8.
+- **400:** `invalid subject`; `at most 2 device tokens` for more than two `X-Entity-Token` headers.
 - **401:** `token required`, `invalid token`, or an `X-Entity-Token` that doesn't verify or isn't bound to the bearer.
 - **403:** `not entitled to catalog`: the reader doesn't hold the attribute. Distinct from 404. The body says why when the platform did: `{"error":"not entitled to catalog","reason":"<reason>"}`, with no `reason` when it gave none.
   - `reason` is one of `denied`, `device` (the decision needs a verified device: send its `X-Entity-Token`), `owner_only`, `patreon_membership` (prompt the reader to follow the creator's campaign on Patreon) or `subscription_available`. Anything else the platform sends reads as `denied`, so treat an unknown value as `denied` too.
