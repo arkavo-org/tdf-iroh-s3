@@ -314,6 +314,21 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
     hashes.len()
 }
 
+/// Whether anything [`request`] asked for in an earlier run for `sub` is
+/// still pending: the account read deleted then.
+pub fn asked(requests: &Requests, sub: &str) -> bool {
+    let subject = requests.subjects.get(sub);
+    let operator = requests.operator.iter().filter(|((of, _), _)| of == sub);
+    let envelopes = requests.envelopes.values();
+    let envelopes = envelopes.filter(|r| r.owner.as_deref() == Some(sub));
+    subject
+        .map(|r| (r.account_deleted, r.state))
+        .into_iter()
+        .chain(operator.map(|(_, r)| (r.account_deleted, r.state)))
+        .chain(envelopes.map(|r| (r.account_deleted, r.state)))
+        .any(|marked| marked == (true, State::Pending))
+}
+
 /// Take back, from `requests`, what [`request`] asked for in an earlier run
 /// for `sub`, which reads live now: its pending requests marked
 /// `account_deleted`. An operator's stay. An envelope without one is

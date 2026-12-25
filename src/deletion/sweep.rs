@@ -218,8 +218,8 @@ impl Report {
         self.doubtful += 1;
     }
 
-    /// An account that read deleted first in this run and otherwise later:
-    /// a line after the items'.
+    /// An account that read deleted first in this run and otherwise later (a
+    /// line after the items'), or in an earlier run and has no row now.
     fn doubted(&mut self, sub: &str) {
         self.lines
             .push(format!("account {sub}: read as deleted, then not"));
@@ -376,7 +376,12 @@ async fn run<O: ObjectStore>(
                     withdrawn.extend(keys);
                 }
             }
-            Account::NoRecord => report.kept(&format!("account {sub}"), NO_ACCOUNT_RECORD),
+            Account::NoRecord => {
+                report.kept(&format!("account {sub}"), NO_ACCOUNT_RECORD);
+                if accounts::asked(&fold.requests, sub) {
+                    report.doubted(sub);
+                }
+            }
             Account::Deleted(at) => {
                 let recordings = accounts::request(&snapshot, &mut fold.requests, sub, now);
                 report.account_deleted(sub, *at, recordings);
@@ -5857,6 +5862,49 @@ mod tests {
                     for key in recording_keys(hash) {
                         assert!(m.get(&key).await.unwrap().is_some(), "{key}: {report}");
                     }
+                }
+            }
+        }
+
+        /// An account an earlier run read as deleted that has no row now: its
+        /// requests stay, kept, and the run says so and fails.
+        #[tokio::test]
+        async fn an_account_once_deleted_without_a_row_now_is_doubtful() {
+            let hash = h("a1");
+            let of = |key: String, mut record: serde_json::Value| {
+                record["accountDeleted"] = json!(true);
+                (key, record)
+            };
+            let requests = [
+                of(
+                    subject_key(U),
+                    json!({"subject": U, "requestedAt": 1, "reason": "r"}),
+                ),
+                of(
+                    operator_key(U, &hash),
+                    json!({"hash": hash, "subject": U, "requestedAt": 1, "reason": "r",
+                           "scope": "subject"}),
+                ),
+                of(
+                    envelope_key(&hash),
+                    json!({"hash": hash, "owner": U, "supersededAt": 1, "source": "observed"}),
+                ),
+            ];
+            for (key, mut request) in requests {
+                for (state, at, doubtful) in [("pending", None, 1), ("deleted", Some(NOW), 0)] {
+                    let m = bucket();
+                    stored(&m, U, refs(&ours()));
+                    stored(&m, U2, refs(&theirs()));
+                    request["state"] = json!(state);
+                    request["deletedAt"] = json!(at);
+                    put(&m, &key, &request);
+                    let no_row = FakeAccounts::new(&[(U2, Account::Live)]);
+                    let report = sweep(&m, &no_row, true, NOW).await;
+                    assert_eq!(report.doubtful, doubtful, "{key} {state}: {report}");
+                    let line = format!("account {U}: read as deleted, then not");
+                    assert_eq!(has(&report, &line), doubtful == 1, "{report}");
+                    assert!(m.get(&key).await.unwrap().is_some(), "{key} {state}");
+                    assert!(m.get(&pointer_of(U)).await.unwrap().is_some(), "{report}");
                 }
             }
         }
