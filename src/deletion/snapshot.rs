@@ -662,6 +662,7 @@ mod tests {
                     scope: Scope::Hash,
                     state: State::Deleted,
                     deleted_at: Some(20),
+                    account_deleted: false,
                 })
                 .unwrap(),
             ),
@@ -673,6 +674,7 @@ mod tests {
                     reason: "r".into(),
                     state: State::Pending,
                     deleted_at: None,
+                    account_deleted: false,
                 })
                 .unwrap(),
             ),

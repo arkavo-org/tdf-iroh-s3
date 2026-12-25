@@ -18,14 +18,14 @@ use aws_sdk_dynamodb::error::ProvideErrorMetadata;
 use aws_sdk_dynamodb::types::AttributeValue;
 use futures::future::BoxFuture;
 
-use super::due::{all_lifted, envelope_owner};
+use super::due::envelope_owner;
 use super::operator::deletes;
 use super::snapshot::{self, Requests, Snapshot};
 use super::{
     OperatorRequest, Scope, State, SubjectRequest, TRANSITIONS, operator_key, subject_key,
 };
 use crate::catalog_scan::POINTERS;
-use crate::moderation::canonical_subject;
+use crate::moderation::{canonical_subject, is_canonical_subject};
 use crate::object_store::ObjectStore;
 
 /// The reason on the requests a deleted account's erasure writes.
@@ -71,11 +71,6 @@ impl AccountTable {
     pub async fn connect(region: &str, table: &str) -> Self {
         let config = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .region(aws_sdk_dynamodb::config::Region::new(region.to_string()))
-            .timeout_config(
-                aws_sdk_dynamodb::config::timeout::TimeoutConfig::builder()
-                    .operation_timeout(LOOKUP_TIMEOUT)
-                    .build(),
-            )
             .load()
             .await;
         Self::new(Client::new(&config), table)
@@ -92,21 +87,25 @@ impl AccountTable {
 impl Accounts for AccountTable {
     fn account<'a>(&'a self, sub: &'a str) -> BoxFuture<'a, anyhow::Result<Account>> {
         Box::pin(async move {
-            let answer = self
+            let call = format!("account {sub}: dynamodb GetItem on {} failed", self.table);
+            let lookup = self
                 .client
                 .get_item()
                 .table_name(&self.table)
                 .key(USER_ID, AttributeValue::S(sub.to_string()))
                 .projection_expression(format!("{USER_ID}, {DELETED_AT}"))
                 .consistent_read(true)
-                .send()
+                .send();
+            let answer = tokio::time::timeout(LOOKUP_TIMEOUT, lookup)
                 .await
+                .map_err(|_| {
+                    anyhow::anyhow!("{call}: no answer in {} s", LOOKUP_TIMEOUT.as_secs())
+                })?
                 .map_err(|e| {
-                    let call = format!("account {sub}: dynamodb GetItem on {} failed", self.table);
                     // Never the error's debug form: it holds the response.
                     match e.code() {
                         Some(code) => anyhow::anyhow!("{call}: {code}"),
-                        None => anyhow::Error::new(e).context(call),
+                        None => anyhow::Error::new(e).context(call.clone()),
                     }
                 })?;
             let Some(row) = answer.item else {
@@ -207,7 +206,11 @@ async fn once_published<O: ObjectStore>(store: &O) -> anyhow::Result<BTreeSet<St
         for v in &listed {
             let name = v.key.strip_prefix(prefix).unwrap_or(&v.key);
             let name = name.split('/').next().unwrap_or(name);
-            subjects.insert(canonical_subject(name).to_string());
+            // A folder placeholder names nobody.
+            let sub = canonical_subject(name);
+            if is_canonical_subject(sub) {
+                subjects.insert(sub.to_string());
+            }
         }
     }
     Ok(subjects)
@@ -234,9 +237,11 @@ fn holders(snapshot: &Snapshot) -> BTreeSet<String> {
 /// in `snapshot` to go: a scope-`subject` request for each recording its
 /// owner record gives `sub`, and each its catalog lists that has no owner
 /// record (kept for that, and so reported); and a `subjects/` request while
-/// it has any version of a pointer or a transition. A tombstone is asked for again: what
-/// is stored now came after it. Its envelopes need no new request: the
-/// sweep observes them once their pointer is going. How many recordings.
+/// it has any version of a pointer or a transition. They are marked
+/// `account_deleted`: only an account that reads deleted has them due. A
+/// tombstone is asked for again: what is stored now came after it. Its
+/// envelopes need no new request: the sweep observes them once their
+/// pointer is going. How many recordings.
 pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64) -> usize {
     let catalogs = &snapshot.catalogs;
     let mut hashes: BTreeSet<&String> = snapshot
@@ -267,6 +272,7 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
                 scope: Scope::Subject,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: true,
             };
             requests.operator.insert(key, r);
         }
@@ -279,6 +285,7 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
             reason: REASON.to_string(),
             state: State::Pending,
             deleted_at: None,
+            account_deleted: true,
         };
         requests.subjects.insert(sub.to_string(), r);
     }
@@ -292,26 +299,22 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
 }
 
 /// Take back, from `requests`, what [`request`] asked for in an earlier run
-/// for `sub`, which reads live now: the pending requests with its reason,
-/// unless `sub`'s catalog block and suspension stand (then they may be an
-/// operator's, and are due either way). The keys of their records.
+/// for `sub`, which reads live now: its pending requests marked
+/// `account_deleted`. An operator's stay. The keys of their records.
 ///
 /// Identity never undoes a deletion, so this is the trace of a run that read
 /// the wrong table.
-pub fn withdraw(snapshot: &Snapshot, requests: &mut Requests, sub: &str) -> Vec<String> {
-    if all_lifted(&snapshot.moderation, sub).is_none() {
-        return Vec::new();
-    }
+pub fn withdraw(requests: &mut Requests, sub: &str) -> Vec<String> {
     let mut keys = Vec::new();
     requests.operator.retain(|(owner, hash), r| {
-        let ours = owner == sub && r.reason == REASON && r.state == State::Pending;
+        let ours = owner == sub && r.account_deleted && r.state == State::Pending;
         if ours {
             keys.push(operator_key(owner, hash));
         }
         !ours
     });
     let subject = requests.subjects.get(sub);
-    if subject.is_some_and(|r| r.reason == REASON && r.state == State::Pending) {
+    if subject.is_some_and(|r| r.account_deleted && r.state == State::Pending) {
         requests.subjects.remove(sub);
         keys.push(subject_key(sub));
     }
@@ -501,5 +504,28 @@ mod tests {
             let error = answer.expect_err(&format!("{status} {body}"));
             assert!(format!("{error:#}").contains(U), "{error:#}");
         }
+    }
+
+    /// A table that never answers is an error after 30 s, not a run that
+    /// hangs with the lease held.
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_without_an_answer_fails_after_30_s() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = aws_sdk_dynamodb::Config::builder()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(Credentials::new("k", "s", None, None, "test"))
+            .timeout_config(aws_sdk_dynamodb::config::timeout::TimeoutConfig::disabled())
+            .endpoint_url(format!("http://{}", listener.local_addr().unwrap()))
+            .build();
+        let table = AccountTable::new(Client::from_conf(config), "test-accounts");
+        let start = tokio::time::Instant::now();
+        let answer = tokio::time::timeout(Duration::from_secs(300), table.account(U)).await;
+        let error = answer.expect("no limit").unwrap_err();
+        assert_eq!(start.elapsed().as_secs(), 30);
+        assert_eq!(
+            format!("{error:#}"),
+            format!("account {U}: dynamodb GetItem on test-accounts failed: no answer in 30 s")
+        );
     }
 }

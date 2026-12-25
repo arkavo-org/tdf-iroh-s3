@@ -790,6 +790,7 @@ mod tests {
                 reason: "account closed".into(),
                 state,
                 deleted_at: (state == State::Deleted).then_some(NOW - 10),
+                account_deleted: false,
             },
         );
     }

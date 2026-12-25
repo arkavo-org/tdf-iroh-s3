@@ -257,13 +257,14 @@ async fn release_owner(config: &Config, hash: &str, subject: &str, reason: &str)
     }
 }
 
-/// `sweep-deletions`: the report, then counts. Exits 1 when any item
+/// `sweep-deletions`: the report, first saying if the account check is off,
+/// then counts. Exits 1 when any item
 /// failed, or when the run aborts: then the lines of what it did until
 /// then, without counts, and the error chain on stderr.
 async fn sweep_deletions(config: &Config, delete: bool) -> Result<()> {
     let accounts = match &config.deletion {
         None => {
-            tracing::warn!("No [deletion] accounts_table: deleted accounts aren't looked up");
+            println!("accounts not looked up: no [deletion] accounts_table");
             None
         }
         Some(d) => Some(AccountTable::connect(&config.s3.region, &d.accounts_table).await),
@@ -323,6 +324,9 @@ async fn request_deletion(
             Outcome::Rescoped => println!(
                 "requested {key} (replaces a pending scope-{other_scope} request): {reason}"
             ),
+            Outcome::TakenOver => {
+                println!("requested {key} (replaces the account check's request): {reason}")
+            }
             Outcome::Exists => println!("exists {key}"),
         }
     }

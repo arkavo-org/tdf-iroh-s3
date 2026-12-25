@@ -249,15 +249,16 @@ It reads one row at a time, by the account's id (`GetItem`, key `user_id`), and 
 | `deleted_at` is there | erases the account's files, in this run |
 | a row without `deleted_at` | changes nothing: the account is live |
 | no row | keeps everything and reports `kept account <sub>: no account record` |
-| anything else (an error, access denied, a malformed row, no answer in 30 s) | aborts before it writes anything |
-| no row for any of the accounts | aborts before it writes anything: it is the wrong table |
+| anything else (an error, access denied, a malformed row, no answer in 30 s) | aborts before it changes any record or file |
+| no row for any of the accounts | aborts before it changes any record or file: it is the wrong table |
 
-- **What goes, with no 7 days:** the account's pointers in every version, its publish history, its catalog envelopes (the last, empty one too), and every recording whose owner record names it, with that record. The run writes the requests `request-deletion --all` writes, with the reason `account deleted`, and needs no catalog block or suspension.
+- **What goes, with no 7 days:** the account's pointers in every version, its publish history, its catalog envelopes (the last, empty one too), and every recording whose owner record names it, with that record. The run writes the requests `request-deletion --all` writes, marked `"accountDeleted": true`, and needs no catalog block or suspension. Marked requests are due only while the account reads deleted, whatever is blocked or suspended.
 - **Looked up again** just before each item goes. A failed lookup there aborts the run at that item.
 - **What stays:** a blocked recording or envelope while its block stands (a later run deletes it once the block is lifted), and every suspension, block, catalog block and audit record.
 - **Until the next run** the catalog stays readable to those entitled to it: nothing hides it at the deletion itself. Run the sweep daily.
-- **A wrong setting stops the command:** a blank or missing table name, a misspelt key, or a section the config file shouldn't have (`[deletions]`).
-- **If an account reads live again,** the pending requests an earlier run wrote for it are withdrawn, unless its catalog block and suspension both stand: `account <sub>: live, <n> deletion requests withdrawn`. Identity never undoes a deletion, so this is the trace of a run that read the wrong table.
+- **A wrong setting shows:** a blank or missing table name, a misspelt key, or a section the config file shouldn't have (`[deletions]`) stops the command. With no `[deletion]` section, the name put under another one included, the report starts with `accounts not looked up: no [deletion] accounts_table`.
+- **If an account reads live again,** the pending marked requests are withdrawn, blocked and suspended or not: `account <sub>: live, <n> deletion requests withdrawn`. Identity never undoes a deletion, so this is the trace of a run that read the wrong table. An operator's own requests stay; `request-deletion` replaces a marked one with the operator's.
+- **An older build** can't read a marked request: its `sweep-deletions` and `request-deletion` abort while one is stored.
 - **What lands afterwards,** from a token issued before the deletion, goes in the next run.
 - **The report** starts with a line per deleted account that still has something stored, before any item: `account <sub>: deleted (deletedAt <unix seconds>), <n> recordings`, `<n>` counting blocked ones too. Its items follow with everyone's (`deleted subject <sub>`, `deleted recording <hash>`, `deleted envelope <hash>`; `would delete` in a dry run).
 

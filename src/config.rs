@@ -19,7 +19,8 @@ pub struct Config {
     pub deletion: Option<DeletionConfig>,
 }
 
-/// What `sweep-deletions` reads besides the bucket. The node ignores it.
+/// What `sweep-deletions` reads besides the bucket. The node uses none of
+/// it, but doesn't start on a malformed one.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeletionConfig {

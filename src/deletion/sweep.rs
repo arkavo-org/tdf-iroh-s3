@@ -352,7 +352,7 @@ async fn run<O: ObjectStore>(
     for (sub, account) in &accounts {
         match account {
             Account::Live => {
-                let keys = accounts::withdraw(&snapshot, &mut fold.requests, sub);
+                let keys = accounts::withdraw(&mut fold.requests, sub);
                 if !keys.is_empty() {
                     report.withdrawn(sub, keys.len());
                     withdrawn.extend(keys);
@@ -1397,7 +1397,9 @@ async fn verify_tombstones<O: ObjectStore>(
         };
         // A subject has no rule 2: this holds rules 1 and 4.
         if let Item::Subject(sub) = &group.item
-            && due::all_lifted(&read.moderation, sub).is_none()
+            && requests.subjects.get(sub).is_some_and(|r| {
+                due::all_lifted(&read.moderation, sub, r.account_deleted).is_none()
+            })
             && envelopes_pending(requests, &read.catalogs, sub)
         {
             report.kept(&id, ENVELOPES_PENDING);
@@ -1589,7 +1591,10 @@ async fn late_pointers<O: ObjectStore>(
     let written_by: BTreeMap<&str, i64> = requests
         .subjects
         .iter()
-        .filter(|(sub, r)| r.state == State::Deleted && due::all_lifted(moderation, sub).is_none())
+        .filter(|(sub, r)| {
+            r.state == State::Deleted
+                && due::all_lifted(moderation, sub, r.account_deleted).is_none()
+        })
         .map(|(sub, _)| {
             let by = written
                 .get(&subject_key(sub))
@@ -1998,6 +2003,7 @@ mod tests {
                 reason: "account closed".into(),
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
     }
@@ -2416,6 +2422,7 @@ mod tests {
                 reason: "account closed".into(),
                 state: State::Deleted,
                 deleted_at: Some(deleted_at),
+                account_deleted: false,
             },
         );
         block_and_suspend(&m, U);
@@ -2476,6 +2483,7 @@ mod tests {
                 scope: Scope::Subject,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
         // A publish in flight, which the fold keeps.
@@ -2944,6 +2952,7 @@ mod tests {
                 scope: Scope::Subject,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
         let e = envelope(&m, U, b"doc-old");
@@ -3094,6 +3103,7 @@ mod tests {
                 scope: Scope::Hash,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
 
@@ -3642,6 +3652,7 @@ mod tests {
                 scope: Scope::Hash,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
 
@@ -3785,6 +3796,7 @@ mod tests {
                     scope: Scope::Subject,
                     state: State::Pending,
                     deleted_at: None,
+                    account_deleted: false,
                 },
             );
         };
@@ -4036,6 +4048,7 @@ mod tests {
                 scope: Scope::Subject,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
         let before = versions(&m).await;
@@ -4155,6 +4168,7 @@ mod tests {
                 scope: Scope::Subject,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
         m.fail_on(&operator_key(U, &p), Op::Delete);
@@ -4371,6 +4385,7 @@ mod tests {
                     scope: Scope::Hash,
                     state: State::Deleted,
                     deleted_at: Some(deleted_at),
+                    account_deleted: false,
                 },
             );
         }
@@ -4409,6 +4424,7 @@ mod tests {
                     reason: "account closed".into(),
                     state: State::Deleted,
                     deleted_at: Some(deleted_at),
+                    account_deleted: false,
                 },
             );
         }
@@ -5693,25 +5709,42 @@ mod tests {
             }
         }
 
+        /// What the account check asked for when it read [`U`] as deleted:
+        /// for each of `hashes`, and for the subject.
+        fn asked_by_the_check(m: &MemObjects, hashes: &[String], state: &str) {
+            for hash in hashes {
+                put(
+                    m,
+                    &operator_key(U, hash),
+                    json!({"hash": hash, "subject": U, "requestedAt": 1, "reason": "r",
+                           "scope": "subject", "state": state, "accountDeleted": true,
+                           "deletedAt": (state == "deleted").then_some(1)}),
+                );
+            }
+            put(
+                m,
+                &subject_key(U),
+                json!({"subject": U, "requestedAt": 1, "reason": "r", "state": state,
+                       "accountDeleted": true,
+                       "deletedAt": (state == "deleted").then_some(1)}),
+            );
+        }
+
         /// Requests an earlier run wrote for an account that reads live now
-        /// are withdrawn; an operator's, under a standing block, are not.
+        /// are withdrawn, and none is carried out, blocked and suspended or
+        /// not. An operator's stay, whatever their reason.
         #[tokio::test]
         async fn a_live_accounts_deletion_requests_are_withdrawn() {
             for blocked in [false, true] {
                 let m = bucket();
                 let ours = ours();
                 stored(&m, U, refs(&ours));
-                let reason = "account deleted";
+                asked_by_the_check(&m, &ours[..1], "pending");
                 put(
                     &m,
-                    &operator_key(U, &ours[0]),
-                    json!({"hash": ours[0], "subject": U, "requestedAt": 1, "reason": reason,
-                           "scope": "subject", "state": "pending"}),
-                );
-                put(
-                    &m,
-                    &subject_key(U),
-                    json!({"subject": U, "requestedAt": 1, "reason": reason, "state": "pending"}),
+                    &operator_key(U, &ours[1]),
+                    json!({"hash": ours[1], "subject": U, "requestedAt": 1,
+                           "reason": "account deleted", "scope": "hash", "state": "pending"}),
                 );
                 if blocked {
                     block_and_suspend(&m, U);
@@ -5719,16 +5752,103 @@ mod tests {
                 let live = FakeAccounts::new(&[(U, Account::Live)]);
                 let line = format!("account {U}: live, 2 deletion requests withdrawn");
                 let dry = sweep(&m, &live, false, NOW).await;
-                assert_eq!(has(&dry, &line), !blocked, "{dry}");
+                assert!(has(&dry, &line), "{dry}");
                 assert!(m.get(&subject_key(U)).await.unwrap().is_some(), "a dry run");
                 let report = sweep(&m, &live, true, NOW).await;
-                assert_eq!(has(&report, &line), !blocked, "{report}");
-                if !blocked {
-                    assert_eq!(report.deleted, 0, "{report}");
-                    assert!(gone(&m, &subject_key(U)).await);
-                    assert!(gone(&m, &operator_key(U, &ours[0])).await);
-                }
+                assert!(has(&report, &line), "{report}");
+                assert_eq!((report.deleted, report.failures), (0, 0), "{report}");
+                assert!(gone(&m, &subject_key(U)).await);
+                assert!(gone(&m, &operator_key(U, &ours[0])).await);
+                assert!(!gone(&m, &operator_key(U, &ours[1])).await);
             }
+        }
+
+        /// The account check's requests are due only while the account reads
+        /// deleted, though its catalog block and suspension stand: not with
+        /// the check off, not without a row, and not in the run that made
+        /// them once a second lookup says live.
+        #[tokio::test]
+        async fn the_checks_requests_need_a_deleted_account() {
+            let off: Option<FakeAccounts> = None;
+            let no_row = FakeAccounts::new(&[(U, Account::NoRecord), (U2, Account::Live)]);
+            for (accounts, earlier) in [
+                (off, true),
+                (Some(no_row), true),
+                (Some(deleted().deleted_once(U)), false),
+            ] {
+                let m = bucket();
+                let ours = ours();
+                stored(&m, U, refs(&ours));
+                stored(&m, U2, refs(&theirs()));
+                block_and_suspend(&m, U);
+                if earlier {
+                    asked_by_the_check(&m, &ours, "pending");
+                }
+                let accounts = accounts.as_ref().map(|a| a as &dyn Accounts);
+                let report = super::super::sweep(&m, accounts, true, NOW).await.unwrap();
+                assert_eq!((report.deleted, report.failures), (0, 0), "{report}");
+                for hash in &ours {
+                    for key in recording_keys(hash) {
+                        assert!(m.get(&key).await.unwrap().is_some(), "{key}: {report}");
+                    }
+                }
+                assert!(m.get(&pointer_of(U)).await.unwrap().is_some(), "{report}");
+            }
+        }
+
+        /// Nor does its tombstone take a pointer published after it, once
+        /// the account reads live.
+        #[tokio::test]
+        async fn the_checks_tombstone_takes_nothing_of_a_live_account() {
+            let m = bucket();
+            m.set_now(NOW - 2 * VERIFY_AFTER);
+            asked_by_the_check(&m, &[], "deleted");
+            stored(&m, U, refs(&ours()));
+            block_and_suspend(&m, U);
+            m.set_now(NOW);
+            let live = FakeAccounts::new(&[(U, Account::Live)]);
+            let report = sweep(&m, &live, true, NOW).await;
+            assert_eq!(report.failures, 0, "{report}");
+            assert!(m.get(&pointer_of(U)).await.unwrap().is_some(), "{report}");
+        }
+
+        /// A deleted account's blocked envelope stays while the block stands,
+        /// and its recording while another creator's catalog lists it.
+        #[tokio::test]
+        async fn a_block_or_a_live_listing_keeps_a_deleted_accounts_files() {
+            let m = bucket();
+            let ours = ours();
+            stored(&m, U, refs(&ours));
+            let blocked = catalog(format!("{U} 1").as_bytes());
+            put(
+                &m,
+                &format!("moderation/blocks/{blocked}"),
+                json!({"hash": blocked, "reason": "r", "by": "op", "at": 1}),
+            );
+            envelope(&m, U2, b"theirs");
+            publish_2(&m, U2, 1, b"theirs", &[&ours[0]]);
+            let report = sweep(&m, &deleted(), true, NOW).await;
+            assert_eq!(report.failures, 0, "{report}");
+            let document = format!("catalog-documents/{blocked}");
+            assert!(m.get(&document).await.unwrap().is_some(), "{report}");
+            let blob = |hash: &str| format!("blobs/{hash}");
+            assert!(m.get(&blob(&ours[0])).await.unwrap().is_some(), "{report}");
+            assert!(gone(&m, &blob(&ours[1])).await, "{report}");
+        }
+
+        /// A folder placeholder's versions name no account to look up.
+        #[tokio::test]
+        async fn a_name_that_is_no_subject_is_not_looked_up() {
+            let m = bucket();
+            stored(&m, U, refs(&ours()));
+            for name in ["", "arkavo:"] {
+                let key = format!("{POINTERS}{name}");
+                m.insert(&key, "");
+                m.delete_current(&key);
+            }
+            let accounts = FakeAccounts::new(&[(U, Account::Live)]);
+            sweep(&m, &accounts, false, NOW).await;
+            assert_eq!(accounts.asked(), [U]);
         }
 
         /// Any one kind of record is enough for its account to be found.
