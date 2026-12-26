@@ -6203,10 +6203,13 @@ mod tests {
         /// is there: its 7 days start in a run after the pointer went.
         #[tokio::test]
         async fn a_misread_starts_no_clock_on_an_envelope_its_pointer_names() {
-            for (misread, from) in [(true, 9), (false, 1)] {
+            let prefixed = arkavo(U);
+            for (sub, misread, from) in [(U, true, 9), (prefixed.as_str(), true, 9), (U, false, 1)]
+            {
+                let pointer = pointer_of(sub);
                 let m = bucket();
                 let hash = envelope(&m, U2, b"shared");
-                publish_2(&m, U, 1, b"shared", &[]);
+                publish_2(&m, sub, 1, b"shared", &[]);
                 let document = format!("catalog-documents/{hash}");
                 m.insert_with_owner(&document, "shared", U2);
                 let accounts = if misread {
@@ -6215,11 +6218,11 @@ mod tests {
                     deleted()
                 };
                 let report = day(&m, &accounts, 0).await;
-                assert_eq!(gone(&m, &pointer_of(U)).await, !misread, "{report}");
+                assert_eq!(gone(&m, &pointer).await, !misread, "{report}");
                 assert!(gone(&m, &envelope_key(&hash)).await, "{report}");
                 if misread {
                     day(&m, &accounts, 1).await;
-                    m.delete_current(&pointer_of(U));
+                    m.delete_current(&pointer);
                 }
                 for (run, there) in [(from, true), (from + 6, true), (from + 7, false)] {
                     let report = day(&m, &accounts, run).await;
