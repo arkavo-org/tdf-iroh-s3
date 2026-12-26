@@ -145,8 +145,9 @@ pub struct Reader<'a, O> {
     /// The accounts the first read found deleted: all that later reads look
     /// up again. One deleted meanwhile is the next run's.
     deleted: BTreeSet<String>,
-    /// Those of them that read otherwise since, once: not deleted for the
-    /// rest of the run, whatever they read next.
+    /// Those of them, and of the accounts looked up later
+    /// ([`Reader::on_hold`]), that read otherwise since, once: not deleted
+    /// for the rest of the run, whatever they read next.
     doubted: Mutex<BTreeSet<String>>,
 }
 
@@ -169,6 +170,11 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
     /// The accounts that read deleted first and otherwise later.
     pub fn doubted(&self) -> BTreeSet<String> {
         self.doubted.lock().expect("no panic holds it").clone()
+    }
+
+    fn doubt(&self, sub: &str) {
+        let mut doubted = self.doubted.lock().expect("no panic holds it");
+        doubted.insert(sub.to_string());
     }
 
     /// The run's first read, and what the table says of each account with
@@ -207,8 +213,7 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
                 if let Account::Deleted(_) = accounts.account(sub).await? {
                     snapshot.moderation.deleted.insert(sub.clone());
                 } else {
-                    let mut doubted = self.doubted.lock().expect("no panic holds it");
-                    doubted.insert(sub.clone());
+                    self.doubt(sub);
                 }
             }
             let owners = document_owners(self.store, &snapshot, &snapshot.requests).await?;
@@ -253,17 +258,22 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
     }
 
     /// Whether `sub`, which the first read had no reason to look up, reads
-    /// deleted twice: one wrong answer is not enough.
+    /// deleted twice: one wrong answer is not enough. One that then reads
+    /// otherwise is doubted, and not deleted for the rest of the run.
     async fn twice_deleted(&self, sub: &str) -> anyhow::Result<bool> {
         let Some(accounts) = self.accounts else {
             return Ok(false);
         };
-        for _ in 0..2 {
-            if !matches!(accounts.account(sub).await?, Account::Deleted(_)) {
-                return Ok(false);
-            }
+        let reads_deleted =
+            async || anyhow::Ok(matches!(accounts.account(sub).await?, Account::Deleted(_)));
+        if self.doubted().contains(sub) || !reads_deleted().await? {
+            return Ok(false);
         }
-        Ok(true)
+        let again = reads_deleted().await?;
+        if !again {
+            self.doubt(sub);
+        }
+        Ok(again)
     }
 }
 

@@ -6705,6 +6705,31 @@ mod tests {
             }
         }
 
+        /// Once those two lookups differ, that account's hold stands for the
+        /// rest of the run, and the run fails.
+        #[tokio::test]
+        async fn a_documents_owner_read_two_ways_keeps_its_hold() {
+            for delete in [false, true] {
+                let m = bucket();
+                let hashes = [b"doc 1", b"doc 2"].map(|doc| {
+                    let hash = envelope(&m, U, doc);
+                    put(&m, &index_of(&hash), index_record(U2, &[]));
+                    envelope_request(&m, &hash, U2, NOW - GRACE);
+                    hash
+                });
+                catalog_block(&m, U);
+                let accounts = deleted().first(U, &[Account::Deleted(AT), Account::Live]);
+                let report = sweep(&m, &accounts, delete, NOW).await;
+                for hash in hashes {
+                    let line = format!("kept envelope {hash}: owner hidden");
+                    assert!(has(&report, &line), "{report}");
+                }
+                let line = format!("account {U}: read as deleted, then not");
+                assert!(has(&report, &line), "{report}");
+                assert_eq!((report.failures, report.doubtful), (0, 1), "{report}");
+            }
+        }
+
         /// The index record's account's hold counts as the document's does.
         #[tokio::test]
         async fn a_hold_keeps_what_its_accounts_index_record_names() {
