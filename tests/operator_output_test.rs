@@ -225,7 +225,20 @@ async fn one_deleted_owner() -> (String, Arc<Mutex<Cloud>>) {
 /// after it, against [`one_deleted_owner`]. Its exit status, stdout, stderr
 /// and what S3 and DynamoDB saw.
 async fn sweep_deletions(deletion: &str, args: &[&str]) -> (bool, String, String, Cloud) {
+    command(deletion, &[&["sweep-deletions"], args].concat(), &[]).await
+}
+
+/// Any command so, with `objects` in S3 too.
+async fn command(
+    deletion: &str,
+    args: &[&str],
+    objects: &[(String, serde_json::Value)],
+) -> (bool, String, String, Cloud) {
     let (endpoint, cloud) = one_deleted_owner().await;
+    for (key, body) in objects {
+        let body = body.to_string().into_bytes();
+        cloud.lock().unwrap().objects.insert(key.clone(), body);
+    }
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.toml");
     std::fs::write(
@@ -245,7 +258,6 @@ async fn sweep_deletions(deletion: &str, args: &[&str]) -> (bool, String, String
         .env("AWS_ENDPOINT_URL_DYNAMODB", &endpoint)
         .arg("--config")
         .arg(&config)
-        .arg("sweep-deletions")
         .args(args)
         .output()
         .await
@@ -324,4 +336,48 @@ async fn a_misplaced_account_check_is_reported_or_stops_the_sweep() {
         assert!(!ok && stdout.is_empty(), "{wrong}: {stdout}");
         assert_eq!(cloud.writes, Vec::<String>::new(), "{wrong}");
     }
+}
+
+/// `request-deletion --all` says of each request what became of it: one of
+/// the account check's that no operator's replaces is withdrawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn request_deletion_reports_a_withdrawn_request() {
+    let envelope = "e".repeat(64);
+    let withdrawn = format!("deletion-requests/envelopes/{envelope}");
+    let objects = [
+        (
+            format!("moderation/catalog-blocks/{ACCOUNT}"),
+            serde_json::json!({"subject": ACCOUNT, "reason": "r", "by": "op", "at": 1}),
+        ),
+        (
+            format!("moderation/suspensions/{ACCOUNT}"),
+            serde_json::json!({"subject": ACCOUNT, "reason": "r", "hideCatalog": false,
+                               "by": "op", "at": 1}),
+        ),
+        (
+            withdrawn.clone(),
+            serde_json::json!({"hash": envelope, "owner": ACCOUNT, "supersededAt": 1,
+                               "source": "observed", "state": "pending", "accountDeleted": true}),
+        ),
+    ];
+    let args = [
+        "request-deletion",
+        "--subject",
+        ACCOUNT,
+        "--all",
+        "--reason",
+        "gone",
+    ];
+    let (ok, stdout, stderr, cloud) = command("", &args, &objects).await;
+    assert!(ok, "{stdout}{stderr}");
+    assert_eq!(
+        stdout,
+        format!(
+            "requested deletion-requests/operator/{ACCOUNT}/{HASH}: gone\n\
+             withdrawn {withdrawn}: the account check's request\n\
+             requested deletion-requests/subjects/{ACCOUNT}: gone\n\
+             coverage: live indexes and owner records; add --hash for anything else\n"
+        )
+    );
+    assert!(!cloud.objects.contains_key(&withdrawn));
 }

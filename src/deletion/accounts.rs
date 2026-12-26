@@ -23,10 +23,10 @@ use super::due::envelope_owner;
 use super::operator::deletes;
 use super::snapshot::{self, Requests, Snapshot, StoredBy};
 use super::{
-    DOCUMENTS, OperatorRequest, Scope, State, SubjectRequest, TRANSITIONS, envelope_key,
-    operator_key, subject_key,
+    DOCUMENTS, EnvelopeRequest, OperatorRequest, Scope, State, SubjectRequest, TRANSITIONS,
+    envelope_key, operator_key, subject_key,
 };
-use crate::catalog_scan::POINTERS;
+use crate::catalog_scan::{Catalogs, POINTERS};
 use crate::moderation::{canonical_subject, is_canonical_subject, valid_subject};
 use crate::object_store::ObjectStore;
 
@@ -158,6 +158,11 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
         }
     }
 
+    /// Whether it looks accounts up.
+    pub fn checks(&self) -> bool {
+        self.accounts.is_some()
+    }
+
     /// The accounts that read deleted first and otherwise later.
     pub fn doubted(&self) -> BTreeSet<String> {
         self.doubted.lock().expect("no panic holds it").clone()
@@ -170,7 +175,6 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
         let mut found = Vec::new();
         if let Some(accounts) = self.accounts {
             snapshot.once_published = once_published(self.store).await?;
-            snapshot.restored_by = restored_by(self.store, &snapshot).await?;
             for sub in holders(&snapshot) {
                 let account = accounts.account(&sub).await?;
                 if let Account::Deleted(_) = account {
@@ -187,6 +191,9 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
             );
         }
         snapshot.moderation.deleted = self.deleted.iter().cloned().collect();
+        if self.checks() {
+            snapshot.restored_by = restored_by(self.store, &snapshot).await?;
+        }
         Ok((snapshot, found))
     }
 
@@ -195,7 +202,6 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
     pub async fn again(&self) -> anyhow::Result<Snapshot> {
         let mut snapshot = snapshot::read(self.store).await?;
         if let Some(accounts) = self.accounts {
-            snapshot.restored_by = restored_by(self.store, &snapshot).await?;
             for sub in self.deleted.difference(&self.doubted()) {
                 if let Account::Deleted(_) = accounts.account(sub).await? {
                     snapshot.moderation.deleted.insert(sub.clone());
@@ -204,6 +210,7 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
                     doubted.insert(sub.clone());
                 }
             }
+            snapshot.restored_by = restored_by(self.store, &snapshot).await?;
         }
         Ok(snapshot)
     }
@@ -232,27 +239,95 @@ async fn once_published<O: ObjectStore>(store: &O) -> anyhow::Result<BTreeSet<St
     Ok(subjects)
 }
 
-/// [`Snapshot::restored_by`]: the owner its document names, else its index
-/// record's, which a publish stores first. Only reads, and only for an
-/// envelope that has objects again after its deletion.
+/// [`Snapshot::restored_by`]: the owner its document names, but its index
+/// record's when that isn't the request's: a publish stores the index record
+/// first, over a document that may still be the request's owner's. Only
+/// reads, and only for an envelope with objects and a request that is
+/// `deleted` or a deleted account's.
 async fn restored_by<O: ObjectStore>(
     store: &O,
     snapshot: &Snapshot,
 ) -> anyhow::Result<BTreeMap<String, StoredBy>> {
     let mut owners = BTreeMap::new();
     for (hash, r) in &snapshot.requests.envelopes {
-        if r.state != State::Deleted || !snapshot.envelope_objects.contains(hash) {
+        let asked = r.state == State::Deleted || erased(snapshot, r);
+        if !asked || !snapshot.envelope_objects.contains(hash) {
             continue;
         }
-        let index = || {
-            let owner = &snapshot.catalogs.indexes.get(hash)?.owner;
-            Some(StoredBy::Account(canonical_subject(owner).to_string()))
+        let requested = r.owner.as_deref().map(canonical_subject);
+        let index = index_owner(&snapshot.catalogs, hash);
+        let publishing = index.filter(|owner| requested.is_some_and(|r| r != *owner));
+        let owner = match (document_stored_by(store, hash).await?, publishing) {
+            (Some(StoredBy::Account(_)), Some(owner)) => Some(StoredBy::Account(owner.to_string())),
+            (None, _) => index.map(|owner| StoredBy::Account(owner.to_string())),
+            (document, _) => document,
         };
-        if let Some(owner) = document_stored_by(store, hash).await?.or_else(index) {
-            owners.insert(hash.clone(), owner);
-        }
+        owners.extend(owner.map(|owner| (hash.clone(), owner)));
     }
     Ok(owners)
+}
+
+/// Whether `r`'s envelope goes with no 7 days: its owner reads deleted.
+fn erased(read: &Snapshot, r: &EnvelopeRequest) -> bool {
+    let owner = envelope_owner(r, &read.catalogs);
+    owner.is_some_and(|o| read.moderation.deleted.contains(o))
+}
+
+/// Whose envelope `hash`, which no request tracks, is, canonical: its
+/// document's owner's, but its index record's when another account named
+/// there doesn't read deleted. That one's publish stores the document next.
+pub(super) async fn observed_owner<O: ObjectStore>(
+    store: &O,
+    snapshot: &Snapshot,
+    hash: &str,
+) -> anyhow::Result<Option<String>> {
+    let index = index_owner(&snapshot.catalogs, hash);
+    let publishing = index.filter(|owner| !snapshot.moderation.deleted.contains(*owner));
+    let document = document_owner(store, hash).await?;
+    Ok(document.map(|owner| publishing.map_or(owner, str::to_string)))
+}
+
+/// Whom the index record of envelope `hash` names, canonical.
+fn index_owner<'a>(catalogs: &'a Catalogs, hash: &str) -> Option<&'a str> {
+    let index = catalogs.indexes.get(hash)?;
+    Some(canonical_subject(&index.owner))
+}
+
+/// Who else than its request's owner stored envelope `hash`, as `read` and
+/// `requests` say: another account, unless that one reads deleted too, or an
+/// owner that is no subject. It is not the request's to delete then.
+pub(super) fn stored_by_another<'a>(
+    read: &'a Snapshot,
+    requests: &Requests,
+    hash: &str,
+) -> Option<&'a StoredBy> {
+    let requested = requests.envelopes.get(hash)?.owner.as_deref();
+    let stored_by = read.restored_by.get(hash)?;
+    let another = match stored_by {
+        StoredBy::Account(now) => {
+            requested.is_some_and(|r| canonical_subject(r) != now)
+                && !read.moderation.deleted.contains(now)
+        }
+        StoredBy::Unreadable(_) => true,
+    };
+    another.then_some(stored_by)
+}
+
+/// Take back, from `requests`, the pending envelope requests the account
+/// check has due at once ([`erased`]) for what another account stored since:
+/// observed anew, as that account's, each has its 7 days. Their envelopes.
+pub fn hand_over(snapshot: &Snapshot, requests: &mut Requests) -> Vec<String> {
+    let pending = |r: &EnvelopeRequest| r.state == State::Pending && erased(snapshot, r);
+    let marked = requests.envelopes.values().filter(|r| pending(r));
+    let theirs: Vec<String> = marked
+        .map(|r| r.hash.clone())
+        .filter(|hash| {
+            let another = stored_by_another(snapshot, requests, hash);
+            matches!(another, Some(StoredBy::Account(_)))
+        })
+        .collect();
+    requests.envelopes.retain(|hash, _| !theirs.contains(hash));
+    theirs
 }
 
 /// Whom catalog document `hash` names in its owner metadata, if anyone.
@@ -399,8 +474,9 @@ pub fn asked(requests: &Requests, sub: &str) -> bool {
 
 /// Take back, from `requests`, what [`request`] asked for in an earlier run
 /// for `sub`, which reads live now (or for which an operator now asks,
-/// `operator::request_all`): its pending requests marked `account_deleted`. An operator's stay. An envelope without one is
-/// observed anew, its grace starting now. The keys of their records.
+/// `operator::request_all`): its pending requests marked `account_deleted`.
+/// An operator's stay. An envelope without one is observed anew, its grace
+/// starting now. The keys of their records.
 ///
 /// Identity never undoes a deletion, so this is the trace of a run that read
 /// the wrong table.

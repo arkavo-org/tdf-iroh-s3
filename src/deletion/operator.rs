@@ -800,6 +800,24 @@ mod tests {
         assert_eq!(back.subjects[U], subject(U));
     }
 
+    /// Refused, `--all` clears none of them.
+    #[tokio::test]
+    async fn a_refused_all_leaves_the_account_checks_requests() {
+        let m = MemObjects::default();
+        let key = envelope_key(&h("e1"));
+        put(
+            &m,
+            &key,
+            json!({"hash": h("e1"), "owner": U, "supersededAt": 1, "source": "observed",
+                   "state": "pending", "accountDeleted": true}),
+        );
+        request_all(&m, U, WHY, NOW).await.unwrap_err();
+        catalog_block(&m, U, None);
+        request_all(&m, U, WHY, NOW).await.unwrap_err();
+        assert!(m.get(&key).await.unwrap().is_some());
+        assert_eq!(m.deletes(), Vec::<String>::new());
+    }
+
     /// One key holds one operator request, of either scope. A pending one
     /// of the other scope is rewritten when its own scope can't delete the
     /// hash and the requested one can: scope `subject` keeps a blocked

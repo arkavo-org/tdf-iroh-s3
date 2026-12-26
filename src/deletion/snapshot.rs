@@ -50,10 +50,10 @@ pub struct Snapshot {
     /// ([`super::accounts::Reader::first`] fills it, when it looks accounts
     /// up).
     pub once_published: BTreeSet<String>,
-    /// Who stored it, for each envelope with a `deleted` request that has
-    /// objects again ([`super::accounts::Reader`] fills it, when it looks
-    /// accounts up): not the request's owner once another account stored
-    /// the same bytes.
+    /// Who stored it, for each envelope with objects and a request that is
+    /// `deleted` or a deleted account's ([`super::accounts::Reader`] fills
+    /// it, when it looks accounts up): not the request's owner once another
+    /// account stores the same bytes.
     pub restored_by: BTreeMap<String, StoredBy>,
 }
 

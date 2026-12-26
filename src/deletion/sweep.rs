@@ -390,8 +390,12 @@ async fn run<O: ObjectStore>(
             }
         }
     }
+    for hash in accounts::hand_over(&snapshot, &mut fold.requests) {
+        report.forgot(&Item::Envelope(hash.clone()).id(), ANOTHERS);
+        withdrawn.push(envelope_key(&hash));
+    }
     let view = due::view(&snapshot.catalogs, &fold.requests, &snapshot.moderation);
-    let observed = observe(store, &snapshot, &fold.requests, &view, now).await?;
+    let observed = observe(reader, &snapshot, &fold.requests, &view, now).await?;
     let mut requests = fold.requests.clone();
     for r in &observed {
         requests.envelopes.insert(r.hash.clone(), r.clone());
@@ -431,6 +435,10 @@ async fn run<O: ObjectStore>(
         // listing of its pushed objects. Reads only: no grace restarts.
         for item in items {
             let id = item.id();
+            if let Some(owner) = unreadable(item, &snapshot, &requests) {
+                report.failed(&id, &owner);
+                continue;
+            }
             let mut pushed = false;
             if let Item::Recording { hash, .. } = item {
                 let listed = list_keys(store, pushed_keys(hash))
@@ -516,13 +524,14 @@ async fn run<O: ObjectStore>(
 }
 
 /// Spec 3.4 step 4: [`due::observe`], each request's `owner` read from its
-/// document's `owner` metadata, canonical. One whose owner's account reads
-/// deleted is the account check's, marked: were the reading wrong, it is
-/// withdrawn, and no 7 days have run. One of anyone else's that the stored
-/// pointer of such an account names is left for the run after that pointer
-/// went, for the same reason: no withdrawal would find it. Only reads.
+/// document's `owner` metadata, canonical, or with the account check on
+/// [`accounts::observed_owner`]. One whose owner's account reads deleted is
+/// the check's, marked: were the reading wrong, it is withdrawn, and no 7
+/// days have run. One of anyone else's that the stored pointer of such an
+/// account names is left for the run after that pointer went, for the same
+/// reason: no withdrawal would find it. Only reads.
 async fn observe<O: ObjectStore>(
-    store: &O,
+    reader: &Reader<'_, O>,
     snapshot: &Snapshot,
     requests: &Requests,
     view: &View,
@@ -536,7 +545,11 @@ async fn observe<O: ObjectStore>(
         .collect();
     let mut observed = Vec::new();
     for mut r in due::observe(snapshot, requests, view, now) {
-        r.owner = accounts::document_owner(store, &r.hash).await?;
+        r.owner = if reader.checks() {
+            accounts::observed_owner(reader.store, snapshot, &r.hash).await?
+        } else {
+            accounts::document_owner(reader.store, &r.hash).await?
+        };
         let owner = due::envelope_owner(&r, &snapshot.catalogs);
         if let Some(owner) = owner.filter(|o| deleted.contains(*o)) {
             (r.owner, r.account_deleted) = (Some(owner.to_string()), true);
@@ -685,6 +698,10 @@ async fn take<O: ObjectStore>(
     {
         Recheck::Kept(why) => {
             report.kept(&id, &why);
+            return Ok(());
+        }
+        Recheck::Unreadable(e) => {
+            report.failed(&id, &e);
             return Ok(());
         }
         Recheck::Deferred => {
@@ -950,6 +967,8 @@ async fn restart<O: ObjectStore>(
 enum Recheck {
     /// No longer due, with why.
     Kept(String),
+    /// An envelope whose document names an owner that is no subject.
+    Unreadable(anyhow::Error),
     /// Due, but its requester's catalog moved since the first read.
     Deferred,
     /// Due still: the item as the fresh decision names it, and what that
@@ -979,7 +998,11 @@ async fn recheck<O: ObjectStore>(
     let Some(item) = decision.due.iter().find(|i| i.id() == id).cloned() else {
         return Ok(Recheck::Kept(kept_reason(&decision, item)));
     };
+    if let Some(e) = unreadable(&item, &fresh, &fresh.requests) {
+        return Ok(Recheck::Unreadable(e));
+    }
     Ok(match held(&item, &fresh, baseline) {
+        Some(Hold::Anothers) => Recheck::Kept(ANOTHERS.to_string()),
         Some(Hold::PointerNamesIt) => Recheck::Kept(POINTER_NAMES_IT.to_string()),
         Some(Hold::Moved) => Recheck::Deferred,
         None => Recheck::Due {
@@ -994,6 +1017,8 @@ async fn recheck<O: ObjectStore>(
 enum Hold {
     /// An envelope a stored pointer names: kept.
     PointerNamesIt,
+    /// An envelope another account stored since, or one of no account's: kept.
+    Anothers,
     /// Its requester's catalog moved since the first read: deferred.
     Moved,
 }
@@ -1015,11 +1040,28 @@ fn held(item: &Item, fresh: &Snapshot, baseline: &Pointers) -> Option<Hold> {
     {
         return Some(Hold::PointerNamesIt);
     }
+    if let Item::Envelope(hash) = item
+        && accounts::stored_by_another(fresh, &fresh.requests, hash).is_some()
+    {
+        return Some(Hold::Anothers);
+    }
     let current = Pointers::of(&fresh.catalogs);
     requesters(item, fresh)
         .iter()
         .any(|subject| baseline.moved(subject, &current))
         .then_some(Hold::Moved)
+}
+
+/// Why `item` can't be judged: an envelope whose document names an owner
+/// that is no subject.
+fn unreadable(item: &Item, read: &Snapshot, requests: &Requests) -> Option<anyhow::Error> {
+    let Item::Envelope(hash) = item else {
+        return None;
+    };
+    match accounts::stored_by_another(read, requests, hash)? {
+        StoredBy::Unreadable(owner) => Some(accounts::unreadable_owner(hash, owner)),
+        StoredBy::Account(_) => None,
+    }
 }
 
 /// Why the fresh decision keeps `item`: for a recording, the first kept
@@ -1795,6 +1837,7 @@ fn deletable_again(
     };
     match held(item, fresh, baseline) {
         Some(Hold::PointerNamesIt) => Err(POINTER_NAMES_IT.to_string()),
+        Some(Hold::Anothers) => Err(ANOTHERS.to_string()),
         Some(Hold::Moved) => Err(CATALOG_CHANGED.to_string()),
         None => Ok(()),
     }
@@ -6312,6 +6355,244 @@ mod tests {
                     assert_eq!(versions(&m).await, before);
                 } else {
                     assert_eq!(ran.unwrap().failures, 0, "{case}");
+                }
+            }
+        }
+
+        /// Another account's publish stores its index record first: while its
+        /// document is still the deleted account's, late or left over, the
+        /// index record already says whose the envelope is.
+        #[tokio::test]
+        async fn a_publish_under_way_makes_an_envelope_another_accounts() {
+            // The deleted account's request: a tombstone of this age, the
+            // check's still pending, one from before its deletion, or none.
+            for request in [
+                Some(1_800),
+                Some(7_200),
+                Some(86_400),
+                Some(0),
+                Some(-1),
+                None,
+            ] {
+                let m = bucket();
+                m.set_now(NOW - 86_400);
+                let hash = envelope(&m, U, b"doc");
+                match request {
+                    None => {}
+                    Some(0) => marked_envelope(&m, &hash, U),
+                    Some(-1) => envelope_request(&m, &hash, U, NOW - 60),
+                    Some(age) => {
+                        m.set_now(NOW - age);
+                        envelope_tombstone(&m, &hash, Some(U));
+                    }
+                }
+                let index = format!("catalog-indexes/{hash}");
+                put(&m, &index, index_record(&arkavo(U2), &[]));
+
+                // Its 7 days start on day 0 at the earliest.
+                for run in [0, 1, 6] {
+                    let report = day(&m, &deleted(), run).await;
+                    assert_eq!(report.failures, 0, "{report}");
+                    for key in envelope_keys(&hash) {
+                        assert!(!gone(&m, &key).await, "{request:?} {run} {key}: {report}");
+                    }
+                    // A pending request is the other account's from this run.
+                    if run == 0 && matches!(request, Some(0 | -1)) {
+                        let r: EnvelopeRequest = record(&m, &envelope_key(&hash)).await;
+                        assert_eq!((r.owner.as_deref(), r.superseded_at), (Some(U2), NOW));
+                        let line = format!("stored by another account envelope {hash}");
+                        assert!(has(&report, &line), "{report}");
+                    }
+                }
+                let r: EnvelopeRequest = record(&m, &envelope_key(&hash)).await;
+                assert!(!r.account_deleted, "{request:?}: {r:?}");
+                // The publish finishes: nothing is missing.
+                let document = format!("catalog-documents/{hash}");
+                m.insert_with_owner(&document, "doc", U2);
+                publish_2(&m, U2, 1, b"doc", &[]);
+                let report = day(&m, &deleted(), 30).await;
+                assert_eq!(report.failures, 0, "{report}");
+                assert!(!gone(&m, &index).await, "{report}");
+            }
+        }
+
+        /// Published in full, the envelope needs no request at all.
+        #[tokio::test]
+        async fn a_finished_publish_leaves_no_request_of_the_deleted_account() {
+            let m = bucket();
+            let hash = envelope(&m, U2, b"doc");
+            marked_envelope(&m, &hash, U);
+            publish_2(&m, U2, 1, b"doc", &[]);
+            put(
+                &m,
+                &format!("catalog-indexes/{hash}"),
+                index_record(U2, &[]),
+            );
+            let report = day(&m, &deleted(), 0).await;
+            assert_eq!(report.failures, 0, "{report}");
+            assert!(gone(&m, &envelope_key(&hash)).await, "{report}");
+        }
+
+        /// With the check off the document alone says whose an envelope is.
+        #[tokio::test]
+        async fn without_the_check_the_document_names_the_owner() {
+            let m = bucket();
+            let hash = envelope(&m, U, b"doc");
+            put(
+                &m,
+                &format!("catalog-indexes/{hash}"),
+                index_record(U2, &[]),
+            );
+            super::super::sweep(&m, None, true, NOW).await.unwrap();
+            let r: EnvelopeRequest = record(&m, &envelope_key(&hash)).await;
+            assert_eq!(r.owner.as_deref(), Some(U));
+        }
+
+        /// Nor does a deleted account's late index record make another
+        /// account's document its own.
+        #[tokio::test]
+        async fn a_late_index_record_takes_no_other_accounts_envelope() {
+            let m = bucket();
+            let hash = envelope(&m, U2, b"doc");
+            put(&m, &format!("catalog-indexes/{hash}"), index_record(U, &[]));
+            for (run, there) in [(0, true), (1, true), (6, true), (7, false)] {
+                let report = day(&m, &deleted(), run).await;
+                assert_eq!(report.failures, 0, "{report}");
+                for key in envelope_keys(&hash) {
+                    assert_eq!(!gone(&m, &key).await, there, "day {run} {key}: {report}");
+                }
+            }
+        }
+
+        /// The account check's pending request for `hash`, `owner`'s.
+        fn marked_envelope(m: &MemObjects, hash: &str, owner: &str) {
+            put(
+                m,
+                &envelope_key(hash),
+                json!({"hash": hash, "owner": owner, "supersededAt": 1, "source": "observed",
+                       "state": "pending", "accountDeleted": true}),
+            );
+        }
+
+        /// The same whenever in a run that publish starts: its index record
+        /// is there after the run.
+        #[tokio::test]
+        async fn a_publish_that_starts_during_a_run_keeps_its_index_record() {
+            // Which came back, how long ago the deletion was (0: the check's
+            // request is pending; -1: one from before; -2: none), and whether
+            // the account still reads deleted (else its request is as old as
+            // it gets, and the verify step deletes what came back).
+            for (back, age, reads_deleted) in [
+                (&[1][..], 7_200, true),
+                (&[0, 1], 7_200, true),
+                (&[0, 1], 1_800, true),
+                (&[0, 1], 7_200, false),
+                (&[0, 1, 2], 0, true),
+                (&[0, 1, 2], -1, true),
+                (&[0, 1, 2], -2, true),
+            ] {
+                let seeded = || {
+                    let m = bucket();
+                    m.set_now(NOW - 2 * GRACE);
+                    let hash = envelope(&m, U, b"doc");
+                    m.set_now(NOW - age);
+                    match age {
+                        -2 => {}
+                        -1 => envelope_request(&m, &hash, U, NOW - 60),
+                        0 => marked_envelope(&m, &hash, U),
+                        _ => envelope_tombstone(&m, &hash, Some(U)),
+                    }
+                    for (i, key) in envelope_keys(&hash).iter().enumerate() {
+                        if !back.contains(&i) {
+                            m.delete_current(key);
+                        }
+                    }
+                    m.set_now(NOW);
+                    (m, hash)
+                };
+                let accounts = || if reads_deleted { deleted() } else { live() };
+                let (m, hash) = seeded();
+                let before = m.calls();
+                let report = sweep(&m, &accounts(), true, NOW).await;
+                let calls = m.calls() - before;
+                assert_eq!(report.failures, 0, "{report}");
+                let [document, ..] = envelope_keys(&hash);
+                assert!(gone(&m, &document).await, "{back:?}: {report}");
+
+                for n in 1..=calls {
+                    let (m, hash) = seeded();
+                    let index = format!("catalog-indexes/{hash}");
+                    let theirs = index.clone();
+                    m.on_nth_call(n, move |m| put(m, &theirs, index_record(U2, &[])));
+                    let report = sweep(&m, &accounts(), true, NOW).await;
+                    assert_eq!(report.failures, 0, "{report}");
+                    let case = format!("{back:?} {age} {reads_deleted}, call {n}/{calls}");
+                    assert!(!gone(&m, &index).await, "{case}: {report}");
+                }
+            }
+        }
+
+        /// Whoever's of two deleted accounts it is, it goes.
+        #[tokio::test]
+        async fn an_envelope_of_two_deleted_accounts_goes() {
+            for request in [Some(7_200), Some(0), None] {
+                let m = bucket();
+                m.set_now(NOW - 7_200);
+                let hash = envelope(&m, U, b"doc");
+                match request {
+                    None => {}
+                    Some(0) => marked_envelope(&m, &hash, U),
+                    Some(_) => envelope_tombstone(&m, &hash, Some(U)),
+                }
+                let index = format!("catalog-indexes/{hash}");
+                put(&m, &index, index_record(U2, &[]));
+                let both = [U, U2].map(|sub| (sub, Account::Deleted(AT)));
+                let accounts = FakeAccounts::new(&both);
+                for run in [0, 1] {
+                    let report = day(&m, &accounts, run).await;
+                    assert_eq!(report.failures, 0, "{report}");
+                }
+                for key in envelope_keys(&hash) {
+                    assert!(gone(&m, &key).await, "{request:?}: {key}");
+                }
+            }
+        }
+
+        /// A deleted account's index record that came back alone goes at
+        /// once, whichever form names the account.
+        #[tokio::test]
+        async fn a_deleted_accounts_returned_index_record_goes() {
+            let m = bucket();
+            m.set_now(NOW - 2 * VERIFY_AFTER);
+            let hash = catalog(b"doc");
+            envelope_tombstone(&m, &hash, Some(U));
+            let index = format!("catalog-indexes/{hash}");
+            put(&m, &index, index_record(&arkavo(U), &[]));
+            let report = day(&m, &deleted(), 0).await;
+            assert!(gone(&m, &index).await, "{report}");
+        }
+
+        /// A pending request the check left takes no envelope whose document
+        /// names no subject either: every run fails on it, a dry run too.
+        #[tokio::test]
+        async fn a_pending_envelope_with_an_unreadable_owner_stays() {
+            for delete in [false, true] {
+                let m = bucket();
+                let hash = envelope(&m, U, b"doc");
+                marked_envelope(&m, &hash, U);
+                let document = format!("catalog-documents/{hash}");
+                m.insert_with_owner(&document, "doc", "no subject");
+                for _ in 0..2 {
+                    let report = sweep(&m, &deleted(), delete, NOW).await;
+                    assert_eq!(report.failures, 1, "{report}");
+                    let line = format!(
+                        "failed envelope {hash}: {document} unreadable: \
+                         its owner \"no subject\" is not a subject"
+                    );
+                    assert!(has(&report, &line), "{report}");
+                    for key in envelope_keys(&hash) {
+                        assert!(!gone(&m, &key).await, "{key}: {report}");
+                    }
                 }
             }
         }
