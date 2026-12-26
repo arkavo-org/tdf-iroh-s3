@@ -348,10 +348,13 @@ pub async fn sweep<O: ObjectStore>(
     };
     let mut reader = Reader::new(store, accounts);
     let ran = run(&mut reader, delete, now, &mut report).await;
+    let doubted = reader.doubted();
     for (sub, at) in reader.released() {
-        report.account_deleted(&sub, at, 0);
+        if !doubted.contains(&sub) {
+            report.account_deleted(&sub, at, 0);
+        }
     }
-    for sub in reader.doubted() {
+    for sub in doubted {
         report.doubted(&sub);
     }
     match ran {
@@ -6814,6 +6817,39 @@ mod tests {
                 let id = format!("recording {hash}");
                 let lines: Vec<_> = report.lines.iter().filter(|l| l.contains(&id)).collect();
                 assert_eq!(lines, [&format!("{verb} {id}")], "{report}");
+            }
+        }
+
+        /// So when they differ between two envelopes: the hold is back for
+        /// the rest of the run.
+        #[tokio::test]
+        async fn a_hold_that_ended_is_back_once_its_account_reads_otherwise() {
+            let gone_at = Account::Deleted(AT);
+            for (otherwise, went) in [
+                (vec![Account::Live], 1),
+                (vec![Account::NoRecord], 1),
+                (vec![gone_at, Account::Live], 1),
+                (vec![], 3),
+            ] {
+                for delete in [false, true] {
+                    let m = bucket();
+                    for doc in [b"doc 1", b"doc 2", b"doc 3"] {
+                        let hash = envelope(&m, U, doc);
+                        put(&m, &index_of(&hash), index_record(U2, &[]));
+                        envelope_request(&m, &hash, U2, NOW - GRACE);
+                    }
+                    catalog_block(&m, U);
+                    let first = [vec![gone_at, gone_at], otherwise.clone()].concat();
+                    let accounts = deleted().first(U, &first);
+                    let report = sweep(&m, &accounts, delete, NOW).await;
+                    assert_eq!((report.deleted, report.kept), (went, 3 - went), "{report}");
+                    let split = went < 3;
+                    assert_eq!(report.doubtful, usize::from(split), "{report}");
+                    let line = format!("account {U}: read as deleted, then not");
+                    assert_eq!(has(&report, &line), split, "{report}");
+                    let line = format!("account {U}: deleted (deletedAt {AT}), 0 recordings");
+                    assert_eq!(has(&report, &line), !split, "{report}");
+                }
             }
         }
 

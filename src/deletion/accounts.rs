@@ -177,7 +177,8 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
     }
 
     /// The accounts whose hold ended because they read deleted, with their
-    /// `deleted_at`: the first read had no reason to look them up.
+    /// `deleted_at`: the first read had no reason to look them up. Doubted
+    /// ones too.
     pub fn released(&self) -> BTreeMap<String, i64> {
         self.released.lock().expect("no panic holds it").clone()
     }
@@ -269,14 +270,18 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
 
     /// Whether `sub`, which the first read had no reason to look up, reads
     /// deleted twice: one wrong answer is not enough. One that then reads
-    /// otherwise is doubted, and not deleted for the rest of the run.
+    /// otherwise, for this envelope or a later one, is doubted, and not deleted for the rest of the run.
     async fn twice_deleted(&self, sub: &str) -> anyhow::Result<bool> {
         let Some(accounts) = self.accounts else {
             return Ok(false);
         };
-        if self.doubted().contains(sub)
-            || !matches!(accounts.account(sub).await?, Account::Deleted(_))
-        {
+        if self.doubted().contains(sub) {
+            return Ok(false);
+        }
+        if !matches!(accounts.account(sub).await?, Account::Deleted(_)) {
+            if self.released().contains_key(sub) {
+                self.doubt(sub);
+            }
             return Ok(false);
         }
         let Account::Deleted(at) = accounts.account(sub).await? else {
