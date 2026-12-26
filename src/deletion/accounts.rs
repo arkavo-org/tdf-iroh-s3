@@ -21,7 +21,7 @@ use futures::future::BoxFuture;
 
 use super::due::envelope_owner;
 use super::operator::deletes;
-use super::snapshot::{self, Requests, Snapshot};
+use super::snapshot::{self, Requests, Snapshot, StoredBy};
 use super::{
     DOCUMENTS, OperatorRequest, Scope, State, SubjectRequest, TRANSITIONS, envelope_key,
     operator_key, subject_key,
@@ -232,39 +232,64 @@ async fn once_published<O: ObjectStore>(store: &O) -> anyhow::Result<BTreeSet<St
     Ok(subjects)
 }
 
-/// [`Snapshot::restored_by`]. Only reads, and only for an envelope that has
-/// objects again after its deletion.
+/// [`Snapshot::restored_by`]: the owner its document names, else its index
+/// record's, which a publish stores first. Only reads, and only for an
+/// envelope that has objects again after its deletion.
 async fn restored_by<O: ObjectStore>(
     store: &O,
     snapshot: &Snapshot,
-) -> anyhow::Result<BTreeMap<String, String>> {
+) -> anyhow::Result<BTreeMap<String, StoredBy>> {
     let mut owners = BTreeMap::new();
     for (hash, r) in &snapshot.requests.envelopes {
-        if r.state == State::Deleted
-            && snapshot.envelope_objects.contains(hash)
-            && let Some(owner) = document_owner(store, hash).await?
-        {
+        if r.state != State::Deleted || !snapshot.envelope_objects.contains(hash) {
+            continue;
+        }
+        let index = || {
+            let owner = &snapshot.catalogs.indexes.get(hash)?.owner;
+            Some(StoredBy::Account(canonical_subject(owner).to_string()))
+        };
+        if let Some(owner) = document_stored_by(store, hash).await?.or_else(index) {
             owners.insert(hash.clone(), owner);
         }
     }
     Ok(owners)
 }
 
+/// Whom catalog document `hash` names in its owner metadata, if anyone.
+async fn document_stored_by<O: ObjectStore>(
+    store: &O,
+    hash: &str,
+) -> anyhow::Result<Option<StoredBy>> {
+    let key = format!("{DOCUMENTS}{hash}");
+    let owner = store.head_owner(&key).await;
+    let owner = owner
+        .with_context(|| format!("{key} unreadable"))?
+        .flatten();
+    Ok(owner.map(|owner| {
+        if valid_subject(&owner) {
+            StoredBy::Account(canonical_subject(&owner).to_string())
+        } else {
+            StoredBy::Unreadable(owner)
+        }
+    }))
+}
+
 /// The owner, canonical, that catalog document `hash` names in its metadata.
+/// `Err` for one that is no subject.
 pub(super) async fn document_owner<O: ObjectStore>(
     store: &O,
     hash: &str,
 ) -> anyhow::Result<Option<String>> {
-    let key = format!("{DOCUMENTS}{hash}");
-    let owner = store.head_owner(&key).await;
-    let Some(Some(owner)) = owner.with_context(|| format!("{key} unreadable"))? else {
-        return Ok(None);
-    };
-    anyhow::ensure!(
-        valid_subject(&owner),
-        "{key} unreadable: its owner {owner:?} is not a subject"
-    );
-    Ok(Some(canonical_subject(&owner).to_string()))
+    match document_stored_by(store, hash).await? {
+        None => Ok(None),
+        Some(StoredBy::Account(owner)) => Ok(Some(owner)),
+        Some(StoredBy::Unreadable(owner)) => Err(unreadable_owner(hash, &owner)),
+    }
+}
+
+/// Catalog document `hash` names `owner`, which is no subject.
+pub(super) fn unreadable_owner(hash: &str, owner: &str) -> anyhow::Error {
+    anyhow::anyhow!("{DOCUMENTS}{hash} unreadable: its owner {owner:?} is not a subject")
 }
 
 /// Every account the bucket holds anything of, canonical: the subjects of
@@ -343,8 +368,12 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
         requests.subjects.insert(sub.to_string(), r);
     }
     for r in requests.envelopes.values_mut() {
-        let stored_by = snapshot.restored_by.get(&r.hash).map(String::as_str);
-        let ours = stored_by.or_else(|| envelope_owner(r, catalogs)) == Some(sub);
+        let owner = match snapshot.restored_by.get(&r.hash) {
+            Some(StoredBy::Account(owner)) => Some(owner.as_str()),
+            Some(StoredBy::Unreadable(_)) => None,
+            None => envelope_owner(r, catalogs),
+        };
+        let ours = owner == Some(sub);
         if ours && r.state == State::Deleted && snapshot.envelope_objects.contains(&r.hash) {
             (r.state, r.deleted_at) = (State::Pending, None);
             (r.owner, r.account_deleted) = (Some(sub.to_string()), true);
@@ -369,8 +398,8 @@ pub fn asked(requests: &Requests, sub: &str) -> bool {
 }
 
 /// Take back, from `requests`, what [`request`] asked for in an earlier run
-/// for `sub`, which reads live now: its pending requests marked
-/// `account_deleted`. An operator's stay. An envelope without one is
+/// for `sub`, which reads live now (or for which an operator now asks,
+/// `operator::request_all`): its pending requests marked `account_deleted`. An operator's stay. An envelope without one is
 /// observed anew, its grace starting now. The keys of their records.
 ///
 /// Identity never undoes a deletion, so this is the trace of a run that read

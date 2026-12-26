@@ -50,11 +50,21 @@ pub struct Snapshot {
     /// ([`super::accounts::Reader::first`] fills it, when it looks accounts
     /// up).
     pub once_published: BTreeSet<String>,
-    /// Whose document is stored now, canonical, for each envelope with a
-    /// `deleted` request ([`super::accounts::Reader`] fills it, when it
-    /// looks accounts up): not the request's owner once another account
-    /// stored the same bytes.
-    pub restored_by: BTreeMap<String, String>,
+    /// Who stored it, for each envelope with a `deleted` request that has
+    /// objects again ([`super::accounts::Reader`] fills it, when it looks
+    /// accounts up): not the request's owner once another account stored
+    /// the same bytes.
+    pub restored_by: BTreeMap<String, StoredBy>,
+}
+
+/// Whose a stored envelope is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredBy {
+    /// This account, canonical.
+    Account(String),
+    /// Its document's owner metadata, which is no subject: nobody's to
+    /// delete.
+    Unreadable(String),
 }
 
 /// Every deletion request, by the names in its key.

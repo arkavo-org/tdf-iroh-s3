@@ -16,6 +16,9 @@
 //!   `operator/<sub>/<hash>` for every hash in a live index of the
 //!   account's pointers and every hash its owner records name, then
 //!   `subjects/<sub>`, which deletes its pointers and its transitions.
+//!   Any other pending request of the account check's for the account goes
+//!   ([`accounts::withdraw`]): it is due only while the account reads
+//!   deleted, and an envelope with one is never observed.
 //!   That is its whole coverage: anything else needs `--hash`.
 //!
 //! Both read the bucket strictly first ([`snapshot::read`]) and check every
@@ -28,6 +31,7 @@ use bytes::Bytes;
 use serde::Serialize;
 use std::collections::{BTreeSet, HashSet};
 
+use super::accounts;
 use super::snapshot::{self, Snapshot};
 use super::{OperatorRequest, Scope, State, SubjectRequest, operator_key, subject_key};
 use crate::creator_catalog::is_lower_hex_hash;
@@ -50,6 +54,9 @@ pub enum Outcome {
     /// There was a pending request of the account check's (`accounts`),
     /// which goes when the account reads live: the operator's replaces it.
     TakenOver,
+    /// There was a pending request of the account check's that nothing here
+    /// replaces: it is deleted.
+    Withdrawn,
     /// There was a pending request, and it is left as it was.
     Exists,
 }
@@ -107,7 +114,8 @@ pub async fn request_hashes<O: ObjectStore>(
 /// `request-deletion --subject <subject> --all`: a scope-`subject` request
 /// for every hash in the live index of each pointer whose subject is
 /// canonically `subject`, and every hash whose owner record names it,
-/// deduplicated, in hash order; then `subjects/<sub>`, last. `Err`, with
+/// deduplicated, in hash order; then the account check's other pending
+/// requests deleted; then `subjects/<sub>`, last. `Err`, with
 /// nothing written, if the subject or the reason is invalid, if anything
 /// in the bucket is unreadable, or if the subject has no active catalog
 /// block or, that checked first, no active suspension.
@@ -147,6 +155,17 @@ pub async fn request_all<O: ObjectStore>(
     }
 
     let key = subject_key(sub);
+    let mut checks = accounts::withdraw(&mut snapshot.requests.clone(), sub);
+    checks.retain(|k| *k != key && out.iter().all(|r| r.key != *k));
+    for key in checks {
+        store
+            .delete_all_versions(&key)
+            .await
+            .with_context(|| format!("deleting {key} failed"))?;
+        let outcome = Outcome::Withdrawn;
+        out.push(Requested { key, outcome });
+    }
+
     let outcome = match snapshot.requests.subjects.get(sub) {
         None => Outcome::Requested,
         Some(r) if r.state == State::Deleted => Outcome::Renewed,
@@ -224,7 +243,7 @@ async fn write<O: ObjectStore, T: Serialize>(
 ) -> anyhow::Result<Requested> {
     let body = || Bytes::from(serde_json::to_vec(record).expect("request serializes"));
     let outcome = match outcome {
-        Outcome::Exists => Outcome::Exists,
+        Outcome::Exists | Outcome::Withdrawn => outcome,
         Outcome::Requested => {
             let created = store
                 .create(&key, body())
@@ -273,7 +292,7 @@ mod tests {
     use crate::catalog_scan::test_support::{publish, publish_2};
     use crate::deletion::snapshot;
     use crate::deletion::{
-        OperatorRequest, Scope, State, SubjectRequest, operator_key, subject_key,
+        OperatorRequest, Scope, State, SubjectRequest, envelope_key, operator_key, subject_key,
     };
     use crate::object_store::mem::MemObjects;
     use serde_json::json;
@@ -734,6 +753,50 @@ mod tests {
             back.operator[&(U.to_string(), h("a1"))],
             operator(U, &h("a1"), Scope::Subject)
         );
+        assert_eq!(back.subjects[U], subject(U));
+    }
+
+    /// The account check's other pending requests go: none of them is due
+    /// for an account that doesn't read deleted. Its tombstones, an
+    /// operator's requests and another account's stay.
+    #[tokio::test]
+    async fn all_clears_the_account_checks_other_requests() {
+        let m = MemObjects::default();
+        block_and_suspend(&m, U);
+        let other = "650e8400-e29b-41d4-a716-446655440000";
+        let envelope = |hash: &str, sub: &str, state: &str, marked: bool| {
+            let deleted_at = (state == "deleted").then_some(1);
+            put(
+                &m,
+                &envelope_key(hash),
+                json!({"hash": hash, "owner": sub, "supersededAt": 1, "source": "observed",
+                       "state": state, "deletedAt": deleted_at, "accountDeleted": marked}),
+            );
+        };
+        envelope(&h("e1"), U, "pending", true);
+        envelope(&h("e2"), U, "pending", false);
+        envelope(&h("e3"), U, "deleted", true);
+        envelope(&h("e4"), other, "pending", true);
+        // A recording that has no owner record any more.
+        let checks = OperatorRequest {
+            account_deleted: true,
+            ..operator(U, &h("a1"), Scope::Subject)
+        };
+        store_operator(&m, &checks);
+
+        let out = request_all(&m, U, WHY, NOW).await.unwrap();
+        assert_eq!(
+            keys(&out),
+            [
+                operator_key(U, &h("a1")),
+                envelope_key(&h("e1")),
+                subject_key(U)
+            ]
+        );
+        let back = read_back(&m).await;
+        assert!(back.operator.is_empty(), "{back:?}");
+        let left: Vec<_> = back.envelopes.keys().cloned().collect();
+        assert_eq!(left, [h("e2"), h("e3"), h("e4")]);
         assert_eq!(back.subjects[U], subject(U));
     }
 

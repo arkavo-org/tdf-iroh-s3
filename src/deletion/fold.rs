@@ -633,6 +633,21 @@ mod tests {
             }
         }
 
+        // A replaced envelope is no longer the account check's to withdraw.
+        let marked = EnvelopeRequest {
+            state: State::Pending,
+            deleted_at: None,
+            account_deleted: true,
+            ..deleted
+        };
+        let mut s = chain("u1", &[(100, &[], &[]), (200, &[], &[])]);
+        s.requests.envelopes.insert(catalog(1), marked);
+        let envelope = &fold(&s, NOW).requests.envelopes[&catalog(1)];
+        assert_eq!(
+            (envelope.superseded_at, envelope.account_deleted),
+            (200, false)
+        );
+
         // Folding what a fold wrote, over the same transitions (a crash
         // before they were deleted), changes nothing.
         let (q, r) = (h("a2"), h("a3"));

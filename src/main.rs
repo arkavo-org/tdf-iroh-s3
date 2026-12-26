@@ -328,6 +328,7 @@ async fn request_deletion(
             Outcome::TakenOver => {
                 println!("requested {key} (replaces the account check's request): {reason}")
             }
+            Outcome::Withdrawn => println!("withdrawn {key}: the account check's request"),
             Outcome::Exists => println!("exists {key}"),
         }
     }
