@@ -531,7 +531,7 @@ async fn observe<O: ObjectStore>(
     let deleted = &snapshot.moderation.deleted;
     let pointers = snapshot.catalogs.pointers.iter();
     let named: BTreeSet<&String> = pointers
-        .filter(|p| deleted.contains(canonical_subject(&p.subject)))
+        .filter(|p| deleted.contains(&p.subject))
         .map(|p| &p.catalog_hash)
         .collect();
     let mut observed = Vec::new();
