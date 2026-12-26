@@ -415,6 +415,8 @@ async fn run<O: ObjectStore>(
     let mut gone = BTreeSet::new();
     // The requests this run closed (in a dry run: would close): not kept.
     let mut closed = BTreeSet::new();
+    // `requests` without the envelopes a dry run would delete.
+    let mut left = requests.clone();
     if delete {
         write_fold(store, &snapshot.requests, &fold).await?;
         for key in &withdrawn {
@@ -444,6 +446,13 @@ async fn run<O: ObjectStore>(
             if let Some(owner) = unreadable(item, &snapshot, &requests) {
                 report.failed(&id, &owner);
                 continue;
+            }
+            if let Item::Envelope(hash) = item {
+                if reader.on_hold(&snapshot, &requests, hash).await? {
+                    report.kept(&id, due::OWNER_HIDDEN);
+                    continue;
+                }
+                left.envelopes.remove(hash);
             }
             let mut pushed = false;
             if let Item::Recording { hash, .. } = item {
@@ -481,10 +490,10 @@ async fn run<O: ObjectStore>(
             }
         }
     }
-    verify_tombstones(
+    let forgotten = verify_tombstones(
         reader,
         delete,
-        (&requests, &snapshot.request_written),
+        (&left, &snapshot.request_written),
         &mut baseline,
         now,
         report,
@@ -519,12 +528,14 @@ async fn run<O: ObjectStore>(
                 let view = due::view(&last.catalogs, &last.requests, &last.moderation);
                 report
                     .lines
-                    .extend(listed_tombstones(&last.requests, &view));
+                    .extend(listed_tombstones(&last.requests, &view, &BTreeSet::new()));
             }
             Err(e) => report.failed(FINAL_READ, &e),
         }
     } else {
-        report.lines.extend(listed_tombstones(&requests, &view));
+        report
+            .lines
+            .extend(listed_tombstones(&left, &view, &forgotten));
     }
     Ok(())
 }
@@ -1007,7 +1018,14 @@ async fn recheck<O: ObjectStore>(
     if let Some(e) = unreadable(&item, &fresh, &fresh.requests) {
         return Ok(Recheck::Unreadable(e));
     }
-    Ok(match held(&item, &fresh, baseline) {
+    let hold = held(&item, &fresh, baseline);
+    if hold.is_none()
+        && let Item::Envelope(hash) = &item
+        && reader.on_hold(&fresh, &fresh.requests, hash).await?
+    {
+        return Ok(Recheck::Kept(due::OWNER_HIDDEN.to_string()));
+    }
+    Ok(match hold {
         Some(Hold::Anothers) => Recheck::Kept(ANOTHERS.to_string()),
         Some(Hold::PointerNamesIt) => Recheck::Kept(POINTER_NAMES_IT.to_string()),
         Some(Hold::Moved) => Recheck::Deferred,
@@ -1411,11 +1429,12 @@ async fn close_requests<O: ObjectStore>(
 ///
 /// It reads the bucket again first: with `delete`, the requests and their
 /// write times too; in a dry run, which wrote nothing, it takes
-/// `unwritten` (the folded and observed requests, and the first read's
-/// write times) instead, and changes nothing. A recording's tombstones
+/// `unwritten` (the folded and observed requests, less the envelopes it
+/// would delete, and the first read's write times) instead, and changes
+/// nothing. A recording's tombstones
 /// (`recordings/` and `operator/`, of any subject) are verified together,
 /// by hash. `Err` when a read fails; a failed delete is reported and the
-/// run goes on.
+/// run goes on. Returns the items whose tombstones went, by [`Item::id`].
 async fn verify_tombstones<O: ObjectStore>(
     reader: &Reader<'_, O>,
     delete: bool,
@@ -1423,8 +1442,9 @@ async fn verify_tombstones<O: ObjectStore>(
     baseline: &mut Pointers,
     now: i64,
     report: &mut Report,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<BTreeSet<String>> {
     let store = reader.store;
+    let mut forgotten = BTreeSet::new();
     let read = reader.again().await.context("the verify read failed")?;
     let (requests, written) = if delete {
         (&read.requests, &read.request_written)
@@ -1506,8 +1526,9 @@ async fn verify_tombstones<O: ObjectStore>(
             Some(why) => report.forgot(&id, why),
             None => report.verified(&id),
         }
+        forgotten.insert(id);
     }
-    Ok(())
+    Ok(forgotten)
 }
 
 /// One item's tombstones, verified together.
@@ -1775,19 +1796,30 @@ async fn again<O: ObjectStore>(
     report: &mut Report,
 ) -> anyhow::Result<()> {
     let id = group.item.id();
-    if !delete {
-        match deletable_again(read, requests, group, baseline, now) {
-            Ok(()) => report.recreated(&id),
-            Err(why) => report.kept(&id, &why),
-        }
+    let context = || format!("re-checking {id}");
+    let fresh;
+    let (read, requests) = if delete {
+        fresh = reader.again().await.with_context(context)?;
+        (&fresh, &fresh.requests)
+    } else {
+        (read, requests)
+    };
+    let mut judged = deletable_again(read, requests, group, baseline, now);
+    if judged.is_ok()
+        && let Item::Envelope(hash) = &group.item
+        && reader
+            .on_hold(read, requests, hash)
+            .await
+            .with_context(context)?
+    {
+        judged = Err(due::OWNER_HIDDEN.to_string());
+    }
+    if let Err(why) = judged {
+        report.kept(&id, &why);
         return Ok(());
     }
-    let fresh = reader
-        .again()
-        .await
-        .with_context(|| format!("re-checking {id}"))?;
-    if let Err(why) = deletable_again(&fresh, &fresh.requests, group, baseline, now) {
-        report.kept(&id, &why);
+    if !delete {
+        report.recreated(&id);
         return Ok(());
     }
     // Tombstoned items' keys: no transition is among them.
@@ -1853,8 +1885,13 @@ fn deletable_again(
 
 /// Spec 3.4 step 8: each recording a tombstone covers that a catalog
 /// lists (`L`), and each envelope a tombstone covers that a pointer names
-/// (`C`). Reported only: the sweep never acts on them.
-fn listed_tombstones(requests: &Requests, view: &View) -> Vec<String> {
+/// (`C`), but for the items in `forgotten`, whose tombstones a dry run would
+/// remove. Reported only: the sweep never acts on them.
+fn listed_tombstones(
+    requests: &Requests,
+    view: &View,
+    forgotten: &BTreeSet<String>,
+) -> Vec<String> {
     let recordings: BTreeSet<&String> = requests
         .recordings
         .values()
@@ -1871,11 +1908,15 @@ fn listed_tombstones(requests: &Requests, view: &View) -> Vec<String> {
         .collect();
     let recordings = recordings
         .into_iter()
-        .map(|hash| format!("deleted recording {hash} is listed again"));
+        .map(|hash| (format!("recording {hash}"), "listed"));
     let envelopes = envelopes
         .into_iter()
-        .map(|hash| format!("deleted envelope {hash} is current again"));
-    recordings.chain(envelopes).collect()
+        .map(|hash| (format!("envelope {hash}"), "current"));
+    recordings
+        .chain(envelopes)
+        .filter(|(id, _)| !forgotten.contains(id))
+        .map(|(id, how)| format!("deleted {id} is {how} again"))
+        .collect()
 }
 
 async fn put_json<O: ObjectStore>(
@@ -6564,6 +6605,195 @@ mod tests {
             }
             let r: EnvelopeRequest = record(&m, &envelope_key(&hash)).await;
             assert_eq!(r.owner.as_deref(), Some(U));
+        }
+
+        /// While a live account's catalog is hidden, the document naming it
+        /// stays, whoever the envelope's request names after one wrong
+        /// lookup, and goes in the first run after the hold is lifted.
+        #[tokio::test]
+        async fn a_hold_keeps_its_accounts_document_after_a_misread() {
+            for suspended in [false, true] {
+                for misread in [1, 2, 3, 6] {
+                    let m = bucket();
+                    recording(&m, &h("1a"), U);
+                    let hash = envelope(&m, U, b"doc");
+                    put(&m, &index_of(&hash), index_record(U2, &[]));
+                    let hold = if suspended {
+                        let key = format!("moderation/suspensions/{U}");
+                        put(
+                            &m,
+                            &key,
+                            json!({"subject": U, "reason": "r", "hideCatalog": true, "by": "op",
+                                   "at": 1}),
+                        );
+                        key
+                    } else {
+                        catalog_block(&m, U);
+                        format!("moderation/catalog-blocks/{U}")
+                    };
+                    let line = format!("kept envelope {hash}: owner hidden");
+                    for run in 0..=misread + 9 {
+                        let accounts = if run == misread {
+                            live().first(U, &[Account::Deleted(AT)])
+                        } else {
+                            live()
+                        };
+                        if run >= misread + 7 {
+                            let now = NOW + run * 86_400;
+                            m.set_now(now);
+                            let report = sweep(&m, &accounts, false, now).await;
+                            assert!(has(&report, &line), "{misread} {run}: {report}");
+                            assert_eq!(report.deleted, 0, "{misread} {run}: {report}");
+                        }
+                        let report = day(&m, &accounts, run).await;
+                        for key in envelope_keys(&hash) {
+                            let case = format!("{suspended} {misread}, day {run} {key}");
+                            assert!(!gone(&m, &key).await, "{case}: {report}");
+                        }
+                        if run >= misread + 7 {
+                            assert!(has(&report, &line), "{misread} {run}: {report}");
+                        }
+                    }
+                    m.delete_current(&hold);
+                    let report = day(&m, &live(), misread + 10).await;
+                    for key in envelope_keys(&hash) {
+                        assert!(gone(&m, &key).await, "{misread} {key}: {report}");
+                    }
+                }
+            }
+        }
+
+        /// The hold of the account a document names counts while that account
+        /// is live and hasn't been asked to give everything up. One the run
+        /// hadn't looked up is looked up twice: one wrong answer costs
+        /// nothing.
+        #[tokio::test]
+        async fn a_documents_hold_counts_while_its_account_is_live() {
+            let gone_at = Account::Deleted(AT);
+            // Whether U has anything else stored, so is looked up at first;
+            // its lookups; whether `--all` was asked for it; what stays.
+            for (stored, first, row, released, stays) in [
+                (false, vec![], Account::Live, false, true),
+                (false, vec![], gone_at, false, false),
+                (false, vec![gone_at], Account::Live, false, true),
+                (false, vec![Account::Live], gone_at, false, true),
+                (false, vec![], Account::NoRecord, false, true),
+                (true, vec![Account::Live], gone_at, false, true),
+                (true, vec![], Account::Live, true, false),
+            ] {
+                for delete in [false, true] {
+                    let case = format!("{stored} {first:?} {row:?} {released} {delete}");
+                    let m = bucket();
+                    let hash = envelope(&m, U, b"doc");
+                    put(&m, &index_of(&hash), index_record(U2, &[]));
+                    envelope_request(&m, &hash, U2, NOW - GRACE);
+                    block_and_suspend(&m, U);
+                    if stored {
+                        recording(&m, &h("1a"), U);
+                    }
+                    if released {
+                        subject_request(&m, U);
+                    }
+                    let accounts =
+                        FakeAccounts::new(&[(U, row), (U2, Account::Live)]).first(U, &first);
+                    let report = sweep(&m, &accounts, delete, NOW).await;
+                    let kept = format!("kept envelope {hash}: owner hidden");
+                    assert_eq!(has(&report, &kept), stays, "{case}: {report}");
+                    let there = !gone(&m, &format!("{DOCUMENTS}{hash}")).await;
+                    assert_eq!(there, stays || !delete, "{case}: {report}");
+                }
+            }
+        }
+
+        /// The index record's account's hold counts as the document's does.
+        #[tokio::test]
+        async fn a_hold_keeps_what_its_accounts_index_record_names() {
+            for delete in [false, true] {
+                let m = bucket();
+                let hash = envelope(&m, U2, b"doc");
+                put(&m, &index_of(&hash), index_record(&arkavo(U), &[]));
+                envelope_request(&m, &hash, U2, NOW - GRACE);
+                catalog_block(&m, U);
+                let report = sweep(&m, &live(), delete, NOW).await;
+                let line = format!("kept envelope {hash}: owner hidden");
+                assert!(has(&report, &line), "{report}");
+                assert!(!gone(&m, &index_of(&hash)).await, "{report}");
+            }
+        }
+
+        /// So for an envelope that came back after its deletion.
+        #[tokio::test]
+        async fn a_hold_keeps_a_returned_document() {
+            for delete in [false, true] {
+                let m = bucket();
+                m.set_now(NOW - 2 * VERIFY_AFTER);
+                let hash = envelope(&m, U, b"doc");
+                put(&m, &index_of(&hash), index_record(U2, &[]));
+                envelope_tombstone(&m, &hash, None);
+                catalog_block(&m, U);
+                m.set_now(NOW);
+                let report = sweep(&m, &live(), delete, NOW).await;
+                let line = format!("kept envelope {hash}: owner hidden");
+                assert!(has(&report, &line), "{report}");
+                assert!(!gone(&m, &format!("{DOCUMENTS}{hash}")).await, "{report}");
+            }
+        }
+
+        /// A document that names nobody, stored long after a deleted
+        /// account's envelope went, is that account's: it goes.
+        #[tokio::test]
+        async fn a_returned_document_naming_nobody_is_its_tombstones() {
+            let m = bucket();
+            m.set_now(NOW - 4 * VERIFY_AFTER);
+            let hash = catalog(b"doc");
+            envelope_tombstone(&m, &hash, Some(U));
+            m.set_now(NOW - VERIFY_AFTER);
+            let document = format!("{DOCUMENTS}{hash}");
+            m.insert(&document, "doc");
+            m.set_now(NOW);
+            let report = sweep(&m, &deleted(), true, NOW).await;
+            assert_eq!(report.failures, 0, "{report}");
+            assert!(
+                has(&report, &format!("deleted envelope {hash}")),
+                "{report}"
+            );
+            assert!(gone(&m, &document).await, "{report}");
+        }
+
+        /// A dry run judges tombstones as after its own deletes: a subject's
+        /// waits for no envelope that goes in the run, and one it would
+        /// forget isn't reported as deleted.
+        #[tokio::test]
+        async fn a_dry_run_verifies_tombstones_as_the_delete_run_does() {
+            for (delete, verified, current) in [
+                (
+                    false,
+                    "would verify",
+                    "would forget envelope {}: current again",
+                ),
+                (true, "verified", "current again envelope {}"),
+            ] {
+                let m = bucket();
+                m.set_now(NOW - 2 * VERIFY_AFTER);
+                block_and_suspend(&m, U);
+                put(
+                    &m,
+                    &subject_key(U),
+                    json!({"subject": U, "requestedAt": 1, "reason": "r", "state": "deleted",
+                           "deletedAt": m.now()}),
+                );
+                let due = envelope(&m, U, b"old");
+                envelope_request(&m, &due, U, NOW - GRACE);
+                let back = envelope(&m, U2, b"doc");
+                envelope_tombstone(&m, &back, Some(U2));
+                publish_2(&m, U2, 1, b"doc", &[]);
+                m.set_now(NOW);
+                let report = sweep(&m, &live(), delete, NOW).await;
+                assert!(has(&report, &format!("{verified} subject {U}")), "{report}");
+                assert!(has(&report, &current.replace("{}", &back)), "{report}");
+                let line = format!("deleted envelope {back} is current again");
+                assert!(!has(&report, &line), "{report}");
+            }
         }
 
         /// Of the accounts its document and its index record name, one that

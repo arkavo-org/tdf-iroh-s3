@@ -19,7 +19,7 @@ use aws_sdk_dynamodb::error::ProvideErrorMetadata;
 use aws_sdk_dynamodb::types::AttributeValue;
 use futures::future::BoxFuture;
 
-use super::due::envelope_owner;
+use super::due::{envelope_owner, everything_requested};
 use super::operator::deletes;
 use super::snapshot::{self, Requests, Snapshot, StoredBy};
 use super::{
@@ -140,6 +140,8 @@ pub struct Reader<'a, O> {
     pub store: &'a O,
     /// `None`: the check is off, and no account reads deleted.
     accounts: Option<&'a dyn Accounts>,
+    /// Every account the first read looked up.
+    looked_up: BTreeSet<String>,
     /// The accounts the first read found deleted: all that later reads look
     /// up again. One deleted meanwhile is the next run's.
     deleted: BTreeSet<String>,
@@ -153,6 +155,7 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
         Self {
             store,
             accounts,
+            looked_up: BTreeSet::new(),
             deleted: BTreeSet::new(),
             doubted: Mutex::default(),
         }
@@ -180,6 +183,7 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
                 if let Account::Deleted(_) = account {
                     self.deleted.insert(sub.clone());
                 }
+                self.looked_up.insert(sub.clone());
                 found.push((sub, account));
             }
             let unknown = |(_, account): &(String, Account)| *account == Account::NoRecord;
@@ -211,6 +215,55 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
             snapshot.document_owners = owners;
         }
         Ok(snapshot)
+    }
+
+    /// Whether envelope `hash`, due on `read` and `requests`, waits for a
+    /// hold on the catalog of a live account that its index record or its
+    /// document names, whoever its request names. An operator asking for
+    /// everything that account published lifts the hold. Never with the
+    /// check off.
+    pub(super) async fn on_hold(
+        &self,
+        read: &Snapshot,
+        requests: &Requests,
+        hash: &str,
+    ) -> anyhow::Result<bool> {
+        let moderation = &read.moderation;
+        if !self.checks() || moderation.hidden.is_empty() {
+            return Ok(false);
+        }
+        let holds = |owner: &str| {
+            moderation.hidden.contains(owner)
+                && !moderation.deleted.contains(owner)
+                && !everything_requested(requests, moderation, owner)
+        };
+        if index_owner(&read.catalogs, hash).is_some_and(holds) {
+            return Ok(true);
+        }
+        let document = match read.document_owners.get(hash) {
+            Some(owner) => owner.clone(),
+            None => document_stored_by(self.store, hash).await?,
+        };
+        match document {
+            Some(StoredBy::Account(owner)) if holds(&owner) => {
+                Ok(self.looked_up.contains(&owner) || !self.twice_deleted(&owner).await?)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Whether `sub`, which the first read had no reason to look up, reads
+    /// deleted twice: one wrong answer is not enough.
+    async fn twice_deleted(&self, sub: &str) -> anyhow::Result<bool> {
+        let Some(accounts) = self.accounts else {
+            return Ok(false);
+        };
+        for _ in 0..2 {
+            if !matches!(accounts.account(sub).await?, Account::Deleted(_)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -288,7 +341,8 @@ fn index_owner<'a>(catalogs: &'a Catalogs, hash: &str) -> Option<&'a str> {
 /// and its document each name an account, and a publish stores the index
 /// record first. Either one keeps the envelope when it is neither the
 /// request's nor deleted. For a request with no owner, that is the one named
-/// beside a deleted account. An owner that is no subject comes first.
+/// beside a deleted account. An owner that is no subject comes first. When
+/// neither names anyone, it is the request's owner's.
 pub(super) fn stored_by(
     read: &Snapshot,
     requests: &Requests,
@@ -306,7 +360,7 @@ pub(super) fn stored_by(
     let requested = request.owner.as_deref().map(canonical_subject);
     let requested = requested.or_else(|| named().find(deleted));
     let another = requested.and_then(|r| named().find(|o| *o != r && !deleted(o)));
-    let owner = another.or(document).or(index)?;
+    let owner = another.or(document).or(index).or(requested)?;
     Some((StoredBy::Account(owner.to_string()), another.is_some()))
 }
 
@@ -616,6 +670,48 @@ mod tests {
         let mut seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         (answer, seen.remove(0))
+    }
+
+    /// Whose an envelope is, and whether another's than its request's, by
+    /// the request's owner, the document's and the index record's.
+    #[test]
+    fn whose_an_envelope_is() {
+        const GONE: &str = U;
+        const GONE_TOO: &str = "650e8400-e29b-41d4-a716-446655440000";
+        const LIVE: &str = "750e8400-e29b-41d4-a716-446655440000";
+        for (request, document, index, whose) in [
+            (Some(GONE), Some(GONE), Some(LIVE), Some((LIVE, true))),
+            (Some(GONE), Some(LIVE), Some(GONE), Some((LIVE, true))),
+            (Some(LIVE), Some(GONE), Some(LIVE), Some((GONE, false))),
+            (None, Some(GONE), Some(LIVE), Some((LIVE, true))),
+            (None, Some(LIVE), Some(GONE), Some((LIVE, true))),
+            (Some(GONE), None, Some(GONE_TOO), Some((GONE_TOO, false))),
+            (Some(GONE), None, Some(LIVE), Some((LIVE, true))),
+            (Some(GONE), None, None, Some((GONE, false))),
+            (None, None, None, None),
+        ] {
+            let hash = "ab".repeat(32);
+            let mut read = Snapshot::default();
+            read.moderation.deleted = [GONE, GONE_TOO].map(str::to_string).into();
+            let owner = document.map(|d| StoredBy::Account(d.to_string()));
+            read.document_owners.insert(hash.clone(), owner);
+            if let Some(owner) = index {
+                let record = crate::catalog_scan::ScannedIndex {
+                    owner: owner.to_string(),
+                    hashes: BTreeSet::new(),
+                };
+                read.catalogs.indexes.insert(hash.clone(), record);
+            }
+            let mut requests = Requests::default();
+            let r = json!({"hash": hash, "owner": request, "supersededAt": 1,
+                           "source": "observed", "state": "deleted", "deletedAt": 1});
+            requests
+                .envelopes
+                .insert(hash.clone(), serde_json::from_value(r).unwrap());
+            let whose = whose.map(|(who, other)| (StoredBy::Account(who.to_string()), other));
+            let case = format!("{request:?} {document:?} {index:?}");
+            assert_eq!(stored_by(&read, &requests, &hash), whose, "{case}");
+        }
     }
 
     /// Only the account's own marked, pending requests count, and are taken

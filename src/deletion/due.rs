@@ -48,7 +48,7 @@ const BLOCK_LIFTED: &str = "block lifted";
 const CATALOG_BLOCK_LIFTED: &str = "catalog block lifted";
 const SUSPENSION_LIFTED: &str = "suspension lifted";
 const ACCOUNT_NOT_DELETED: &str = "account not read as deleted";
-const OWNER_HIDDEN: &str = "owner hidden";
+pub(super) const OWNER_HIDDEN: &str = "owner hidden";
 const UNKNOWN_OWNER: &str = "unknown owner";
 
 /// Spec 3.4 step 3.
@@ -426,7 +426,11 @@ pub(super) fn envelope_owner<'a>(
 /// envelope request names its subject and both still stand. With either
 /// lifted, the request holds nothing: a hidden owner's envelopes stay
 /// hidden.
-fn everything_requested(requests: &Requests, moderation: &ModerationView, subject: &str) -> bool {
+pub(super) fn everything_requested(
+    requests: &Requests,
+    moderation: &ModerationView,
+    subject: &str,
+) -> bool {
     requests
         .subjects
         .get(subject)
