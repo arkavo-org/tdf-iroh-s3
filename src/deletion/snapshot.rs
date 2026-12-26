@@ -50,11 +50,11 @@ pub struct Snapshot {
     /// ([`super::accounts::Reader::first`] fills it, when it looks accounts
     /// up).
     pub once_published: BTreeSet<String>,
-    /// Who stored it, for each envelope with objects and a request that is
-    /// `deleted` or a deleted account's ([`super::accounts::Reader`] fills
-    /// it, when it looks accounts up): not the request's owner once another
-    /// account stores the same bytes.
-    pub restored_by: BTreeMap<String, StoredBy>,
+    /// Whom its document names, if anyone, for each envelope with objects and
+    /// a request that is `deleted` or a deleted account's
+    /// ([`super::accounts::document_owners`] fills it, when accounts are
+    /// looked up).
+    pub document_owners: BTreeMap<String, Option<StoredBy>>,
 }
 
 /// Whose a stored envelope is.
@@ -130,7 +130,7 @@ pub async fn read<O: ObjectStore>(store: &O) -> anyhow::Result<Snapshot> {
         owners,
         envelope_objects,
         once_published: BTreeSet::new(),
-        restored_by: BTreeMap::new(),
+        document_owners: BTreeMap::new(),
     })
 }
 

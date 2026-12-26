@@ -191,9 +191,6 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
             );
         }
         snapshot.moderation.deleted = self.deleted.iter().cloned().collect();
-        if self.checks() {
-            snapshot.restored_by = restored_by(self.store, &snapshot).await?;
-        }
         Ok((snapshot, found))
     }
 
@@ -210,7 +207,8 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
                     doubted.insert(sub.clone());
                 }
             }
-            snapshot.restored_by = restored_by(self.store, &snapshot).await?;
+            let owners = document_owners(self.store, &snapshot, &snapshot.requests).await?;
+            snapshot.document_owners = owners;
         }
         Ok(snapshot)
     }
@@ -239,30 +237,18 @@ async fn once_published<O: ObjectStore>(store: &O) -> anyhow::Result<BTreeSet<St
     Ok(subjects)
 }
 
-/// [`Snapshot::restored_by`]: the owner its document names, but its index
-/// record's when that isn't the request's: a publish stores the index record
-/// first, over a document that may still be the request's owner's. Only
-/// reads, and only for an envelope with objects and a request that is
-/// `deleted` or a deleted account's.
-async fn restored_by<O: ObjectStore>(
+/// [`Snapshot::document_owners`], for `requests`. Only reads.
+pub(super) async fn document_owners<O: ObjectStore>(
     store: &O,
     snapshot: &Snapshot,
-) -> anyhow::Result<BTreeMap<String, StoredBy>> {
+    requests: &Requests,
+) -> anyhow::Result<BTreeMap<String, Option<StoredBy>>> {
     let mut owners = BTreeMap::new();
-    for (hash, r) in &snapshot.requests.envelopes {
+    for (hash, r) in &requests.envelopes {
         let asked = r.state == State::Deleted || erased(snapshot, r);
-        if !asked || !snapshot.envelope_objects.contains(hash) {
-            continue;
+        if asked && snapshot.envelope_objects.contains(hash) {
+            owners.insert(hash.clone(), document_stored_by(store, hash).await?);
         }
-        let requested = r.owner.as_deref().map(canonical_subject);
-        let index = index_owner(&snapshot.catalogs, hash);
-        let publishing = index.filter(|owner| requested.is_some_and(|r| r != *owner));
-        let owner = match (document_stored_by(store, hash).await?, publishing) {
-            (Some(StoredBy::Account(_)), Some(owner)) => Some(StoredBy::Account(owner.to_string())),
-            (None, _) => index.map(|owner| StoredBy::Account(owner.to_string())),
-            (document, _) => document,
-        };
-        owners.extend(owner.map(|owner| (hash.clone(), owner)));
     }
     Ok(owners)
 }
@@ -274,17 +260,20 @@ fn erased(read: &Snapshot, r: &EnvelopeRequest) -> bool {
 }
 
 /// Whose envelope `hash`, which no request tracks, is, canonical: its
-/// document's owner's, but its index record's when another account named
-/// there doesn't read deleted. That one's publish stores the document next.
+/// document's owner's, but when that one reads deleted, its index record's
+/// if that one doesn't: its publish stores the document next.
 pub(super) async fn observed_owner<O: ObjectStore>(
     store: &O,
     snapshot: &Snapshot,
     hash: &str,
 ) -> anyhow::Result<Option<String>> {
+    let deleted = &snapshot.moderation.deleted;
+    let Some(document) = document_owner(store, hash).await? else {
+        return Ok(None);
+    };
     let index = index_owner(&snapshot.catalogs, hash);
-    let publishing = index.filter(|owner| !snapshot.moderation.deleted.contains(*owner));
-    let document = document_owner(store, hash).await?;
-    Ok(document.map(|owner| publishing.map_or(owner, str::to_string)))
+    let publishing = index.filter(|owner| deleted.contains(&document) && !deleted.contains(*owner));
+    Ok(Some(publishing.map_or(document, str::to_string)))
 }
 
 /// Whom the index record of envelope `hash` names, canonical.
@@ -293,24 +282,42 @@ fn index_owner<'a>(catalogs: &'a Catalogs, hash: &str) -> Option<&'a str> {
     Some(canonical_subject(&index.owner))
 }
 
-/// Who else than its request's owner stored envelope `hash`, as `read` and
-/// `requests` say: another account, unless that one reads deleted too, or an
-/// owner that is no subject. It is not the request's to delete then.
-pub(super) fn stored_by_another<'a>(
-    read: &'a Snapshot,
+/// Who stored envelope `hash`, which `requests` name, as far as `read` says
+/// ([`Snapshot::document_owners`]), and whether that is another than its
+/// request's owner: then it is not the request's to delete. Its index record
+/// and its document each name an account, and a publish stores the index
+/// record first. Either one keeps the envelope when it is neither the
+/// request's nor deleted. For a request with no owner, that is the one named
+/// beside a deleted account. An owner that is no subject comes first.
+pub(super) fn stored_by(
+    read: &Snapshot,
     requests: &Requests,
     hash: &str,
-) -> Option<&'a StoredBy> {
-    let requested = requests.envelopes.get(hash)?.owner.as_deref();
-    let stored_by = read.restored_by.get(hash)?;
-    let another = match stored_by {
-        StoredBy::Account(now) => {
-            requested.is_some_and(|r| canonical_subject(r) != now)
-                && !read.moderation.deleted.contains(now)
-        }
-        StoredBy::Unreadable(_) => true,
+) -> Option<(StoredBy, bool)> {
+    let request = requests.envelopes.get(hash)?;
+    let document = match read.document_owners.get(hash)? {
+        Some(StoredBy::Account(owner)) => Some(owner.as_str()),
+        Some(unreadable) => return Some((unreadable.clone(), true)),
+        None => None,
     };
-    another.then_some(stored_by)
+    let index = index_owner(&read.catalogs, hash);
+    let named = || index.into_iter().chain(document);
+    let deleted = |owner: &&str| read.moderation.deleted.contains(*owner);
+    let requested = request.owner.as_deref().map(canonical_subject);
+    let requested = requested.or_else(|| named().find(deleted));
+    let another = requested.and_then(|r| named().find(|o| *o != r && !deleted(o)));
+    let owner = another.or(document).or(index)?;
+    Some((StoredBy::Account(owner.to_string()), another.is_some()))
+}
+
+/// Who else than its request's owner stored envelope `hash` ([`stored_by`]).
+pub(super) fn stored_by_another(
+    read: &Snapshot,
+    requests: &Requests,
+    hash: &str,
+) -> Option<StoredBy> {
+    let (owner, another) = stored_by(read, requests, hash)?;
+    another.then_some(owner)
 }
 
 /// Take back, from `requests`, the pending envelope requests the account
@@ -442,14 +449,15 @@ pub fn request(snapshot: &Snapshot, requests: &mut Requests, sub: &str, now: i64
         };
         requests.subjects.insert(sub.to_string(), r);
     }
-    for r in requests.envelopes.values_mut() {
-        let owner = match snapshot.restored_by.get(&r.hash) {
-            Some(StoredBy::Account(owner)) => Some(owner.as_str()),
-            Some(StoredBy::Unreadable(_)) => None,
-            None => envelope_owner(r, catalogs),
-        };
-        let ours = owner == Some(sub);
-        if ours && r.state == State::Deleted && snapshot.envelope_objects.contains(&r.hash) {
+    let ours = StoredBy::Account(sub.to_string());
+    let deleted = requests.envelopes.values();
+    let deleted = deleted.filter(|r| r.state == State::Deleted);
+    let back: Vec<String> = deleted
+        .filter(|r| stored_by(snapshot, requests, &r.hash).is_some_and(|(by, _)| by == ours))
+        .map(|r| r.hash.clone())
+        .collect();
+    for hash in back {
+        if let Some(r) = requests.envelopes.get_mut(&hash) {
             (r.state, r.deleted_at) = (State::Pending, None);
             (r.owner, r.account_deleted) = (Some(sub.to_string()), true);
         }
