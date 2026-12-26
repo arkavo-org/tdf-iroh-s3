@@ -149,6 +149,9 @@ pub struct Reader<'a, O> {
     /// ([`Reader::on_hold`]), that read otherwise since, once: not deleted
     /// for the rest of the run, whatever they read next.
     doubted: Mutex<BTreeSet<String>>,
+    /// The accounts whose hold ended because they read deleted
+    /// ([`Reader::on_hold`]), with their `deleted_at`.
+    released: Mutex<BTreeMap<String, i64>>,
 }
 
 impl<'a, O: ObjectStore> Reader<'a, O> {
@@ -159,6 +162,7 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
             looked_up: BTreeSet::new(),
             deleted: BTreeSet::new(),
             doubted: Mutex::default(),
+            released: Mutex::default(),
         }
     }
 
@@ -170,6 +174,12 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
     /// The accounts that read deleted first and otherwise later.
     pub fn doubted(&self) -> BTreeSet<String> {
         self.doubted.lock().expect("no panic holds it").clone()
+    }
+
+    /// The accounts whose hold ended because they read deleted, with their
+    /// `deleted_at`: the first read had no reason to look them up.
+    pub fn released(&self) -> BTreeMap<String, i64> {
+        self.released.lock().expect("no panic holds it").clone()
     }
 
     fn doubt(&self, sub: &str) {
@@ -264,16 +274,18 @@ impl<'a, O: ObjectStore> Reader<'a, O> {
         let Some(accounts) = self.accounts else {
             return Ok(false);
         };
-        let reads_deleted =
-            async || anyhow::Ok(matches!(accounts.account(sub).await?, Account::Deleted(_)));
-        if self.doubted().contains(sub) || !reads_deleted().await? {
+        if self.doubted().contains(sub)
+            || !matches!(accounts.account(sub).await?, Account::Deleted(_))
+        {
             return Ok(false);
         }
-        let again = reads_deleted().await?;
-        if !again {
+        let Account::Deleted(at) = accounts.account(sub).await? else {
             self.doubt(sub);
-        }
-        Ok(again)
+            return Ok(false);
+        };
+        let mut released = self.released.lock().expect("no panic holds it");
+        released.insert(sub.to_string(), at);
+        Ok(true)
     }
 }
 

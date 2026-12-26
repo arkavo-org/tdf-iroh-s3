@@ -204,7 +204,8 @@ impl Report {
     }
 
     /// An account identity deleted, which this run erases: a line before
-    /// its items', not counted.
+    /// its items', not counted. After them for one that had only a document
+    /// left, whose hold ended.
     fn account_deleted(&mut self, sub: &str, at: i64, recordings: usize) {
         self.lines.push(format!(
             "account {sub}: deleted (deletedAt {at}), {recordings} recordings"
@@ -347,6 +348,9 @@ pub async fn sweep<O: ObjectStore>(
     };
     let mut reader = Reader::new(store, accounts);
     let ran = run(&mut reader, delete, now, &mut report).await;
+    for (sub, at) in reader.released() {
+        report.account_deleted(&sub, at, 0);
+    }
     for sub in reader.doubted() {
         report.doubted(&sub);
     }
@@ -415,7 +419,7 @@ async fn run<O: ObjectStore>(
     let mut gone = BTreeSet::new();
     // The requests this run closed (in a dry run: would close): not kept.
     let mut closed = BTreeSet::new();
-    // `requests` without the envelopes a dry run would delete.
+    // `requests` without the envelopes and recordings a dry run would delete.
     let mut left = requests.clone();
     if delete {
         write_fold(store, &snapshot.requests, &fold).await?;
@@ -466,6 +470,10 @@ async fn run<O: ObjectStore>(
                 report.pushed_again(&id);
             } else {
                 report.deleted(&id);
+                if let Item::Recording { hash, .. } = item {
+                    left.recordings.retain(|(_, h), _| h != hash);
+                    left.operator.retain(|(_, h), _| h != hash);
+                }
                 // Every transition of the subject would go with it.
                 if let Item::Subject(sub) = item {
                     let of_subject = fold.kept.iter().map(|(key, _)| key).filter(|key| {
@@ -1429,8 +1437,8 @@ async fn close_requests<O: ObjectStore>(
 ///
 /// It reads the bucket again first: with `delete`, the requests and their
 /// write times too; in a dry run, which wrote nothing, it takes
-/// `unwritten` (the folded and observed requests, less the envelopes it
-/// would delete, and the first read's write times) instead, and changes
+/// `unwritten` (the folded and observed requests, less the envelopes and
+/// recordings it would delete, and the first read's write times) instead, and changes
 /// nothing. A recording's tombstones
 /// (`recordings/` and `operator/`, of any subject) are verified together,
 /// by hash. `Err` when a read fails; a failed delete is reported and the
@@ -6680,6 +6688,7 @@ mod tests {
                 (false, vec![], Account::NoRecord, false, true),
                 (true, vec![Account::Live], gone_at, false, true),
                 (true, vec![], Account::Live, true, false),
+                (true, vec![], gone_at, false, false),
             ] {
                 for delete in [false, true] {
                     let case = format!("{stored} {first:?} {row:?} {released} {delete}");
@@ -6701,6 +6710,39 @@ mod tests {
                     assert_eq!(has(&report, &kept), stays, "{case}: {report}");
                     let there = !gone(&m, &format!("{DOCUMENTS}{hash}")).await;
                     assert_eq!(there, stays || !delete, "{case}: {report}");
+                    // One whose hold is over is named, once.
+                    let line = format!("account {U}: deleted (deletedAt {AT}), ");
+                    let lines = report.lines.iter().filter(|l| l.starts_with(&line));
+                    let named = !stays && row == gone_at;
+                    assert_eq!(lines.count(), usize::from(named), "{case}: {report}");
+                }
+            }
+        }
+
+        /// With the check off, only the request's owner's hold counts, as
+        /// ever; and with nothing hidden there is none. Neither reads the
+        /// document.
+        #[tokio::test]
+        async fn without_the_check_or_a_hidden_catalog_no_document_is_read() {
+            for (check, hidden) in [(false, true), (true, false)] {
+                for (index, document) in [(U, U2), (U2, U)] {
+                    for delete in [false, true] {
+                        let m = bucket();
+                        let hash = envelope(&m, document, b"doc");
+                        put(&m, &index_of(&hash), index_record(index, &[]));
+                        envelope_request(&m, &hash, U2, NOW - GRACE);
+                        if hidden {
+                            catalog_block(&m, U);
+                        }
+                        m.fail_on(&format!("{DOCUMENTS}{hash}"), Op::Get);
+                        let accounts = live();
+                        let accounts = check.then_some(&accounts as &dyn Accounts);
+                        let report = super::super::sweep(&m, accounts, delete, NOW)
+                            .await
+                            .unwrap_or_else(|a| panic!("{:#}", a.error));
+                        let case = format!("{check} {index} {delete}: {report}");
+                        assert_eq!((report.deleted, report.failures), (1, 0), "{case}");
+                    }
                 }
             }
         }
@@ -6727,6 +6769,51 @@ mod tests {
                 let line = format!("account {U}: read as deleted, then not");
                 assert!(has(&report, &line), "{report}");
                 assert_eq!((report.failures, report.doubtful), (0, 1), "{report}");
+            }
+        }
+
+        /// A recording a dry run would delete isn't also verified: another
+        /// request's old tombstone for it waits, as in the `--delete` run.
+        #[tokio::test]
+        async fn a_dry_run_verifies_no_recording_it_would_delete() {
+            let hash = h("1a");
+            let old = |extra: serde_json::Value| {
+                let mut r = json!({"hash": hash, "subject": U2, "requestedAt": 1,
+                                   "state": "deleted", "deletedAt": NOW - 3 * VERIFY_AFTER});
+                let extra = extra.as_object().unwrap().clone();
+                r.as_object_mut().unwrap().extend(extra);
+                r
+            };
+            let dropped = (recording_key(U2, &hash), old(json!({"seq": 1})));
+            let asked = old(json!({"reason": "r", "scope": "hash"}));
+            let asked = (operator_key(U2, &hash), asked);
+            for (delete, verb, (key, old)) in [
+                (false, "would delete", &dropped),
+                (false, "would delete", &asked),
+                (true, "deleted", &dropped),
+                (true, "deleted", &asked),
+            ] {
+                let m = bucket();
+                m.set_now(NOW - 3 * VERIFY_AFTER);
+                put(&m, key, old);
+                m.set_now(NOW - VERIFY_AFTER);
+                recording(&m, &hash, U);
+                put(
+                    &m,
+                    &format!("moderation/blocks/{hash}"),
+                    json!({"hash": hash, "reason": "r", "by": "op", "at": 1}),
+                );
+                put(
+                    &m,
+                    &operator_key(U, &hash),
+                    json!({"hash": hash, "subject": U, "requestedAt": 1, "reason": "r",
+                           "scope": "hash", "state": "pending"}),
+                );
+                m.set_now(NOW);
+                let report = sweep(&m, &live(), delete, NOW).await;
+                let id = format!("recording {hash}");
+                let lines: Vec<_> = report.lines.iter().filter(|l| l.contains(&id)).collect();
+                assert_eq!(lines, [&format!("{verb} {id}")], "{report}");
             }
         }
 
