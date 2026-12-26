@@ -6713,6 +6713,9 @@ mod tests {
                     assert_eq!(has(&report, &kept), stays, "{case}: {report}");
                     let there = !gone(&m, &format!("{DOCUMENTS}{hash}")).await;
                     assert_eq!(there, stays || !delete, "{case}: {report}");
+                    // Only an account read two ways is doubted.
+                    let split = first == [gone_at] && row != gone_at;
+                    assert_eq!(report.doubtful, usize::from(split), "{case}: {report}");
                     // One whose hold is over is named, once.
                     let line = format!("account {U}: deleted (deletedAt {AT}), ");
                     let lines = report.lines.iter().filter(|l| l.starts_with(&line));
@@ -6850,6 +6853,39 @@ mod tests {
                     let line = format!("account {U}: deleted (deletedAt {AT}), 0 recordings");
                     assert_eq!(has(&report, &line), !split, "{report}");
                 }
+            }
+        }
+
+        /// A run that stops after a hold ended still names the account.
+        #[tokio::test]
+        async fn an_aborted_run_names_the_account_whose_hold_ended() {
+            for delete in [false, true] {
+                let m = bucket();
+                let hashes = [b"doc 1", b"doc 2"].map(|doc| {
+                    let hash = envelope(&m, U, doc);
+                    put(&m, &index_of(&hash), index_record(U2, &[]));
+                    envelope_request(&m, &hash, U2, NOW - GRACE);
+                    hash
+                });
+                catalog_block(&m, U);
+                // U2 at first, then U twice for the first envelope.
+                let accounts = deleted().failing_after(3);
+                let stopped = super::super::sweep(&m, Some(&accounts), delete, NOW)
+                    .await
+                    .unwrap_err();
+                let report = &stopped.report;
+                assert_eq!(accounts.asked(), [U2, U, U], "{report}");
+                let error = format!("{:#}", stopped.error);
+                assert!(error.contains("the account table is down"), "{error}");
+                assert_eq!((report.deleted, report.doubtful), (1, 0), "{report}");
+                let line = format!("account {U}: deleted (deletedAt {AT}), 0 recordings");
+                assert!(has(report, &line), "{report}");
+                let mut left = 0;
+                for hash in &hashes {
+                    let document = format!("{DOCUMENTS}{hash}");
+                    left += usize::from(!gone(&m, &document).await);
+                }
+                assert_eq!(left, if delete { 1 } else { 2 }, "{report}");
             }
         }
 
