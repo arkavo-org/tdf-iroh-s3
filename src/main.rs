@@ -259,7 +259,8 @@ async fn release_owner(config: &Config, hash: &str, subject: &str, reason: &str)
 
 /// `sweep-deletions`: the report, first saying if the account check is off,
 /// then counts. Exits 1 when any item
-/// failed, or when the run aborts: then the lines of what it did until
+/// failed or an account once read as deleted reads otherwise, or when the
+/// run aborts: then the lines of what it did until
 /// then, without counts, and the error chain on stderr.
 async fn sweep_deletions(config: &Config, delete: bool) -> Result<()> {
     let accounts = match &config.deletion {
@@ -291,7 +292,7 @@ async fn sweep_deletions(config: &Config, delete: bool) -> Result<()> {
         }
     };
     println!("{report}");
-    if report.failures > 0 {
+    if report.failures > 0 || report.doubtful > 0 {
         std::process::exit(1);
     }
     Ok(())
@@ -327,6 +328,7 @@ async fn request_deletion(
             Outcome::TakenOver => {
                 println!("requested {key} (replaces the account check's request): {reason}")
             }
+            Outcome::Withdrawn => println!("withdrawn {key}: the account check's request"),
             Outcome::Exists => println!("exists {key}"),
         }
     }

@@ -48,7 +48,7 @@ const BLOCK_LIFTED: &str = "block lifted";
 const CATALOG_BLOCK_LIFTED: &str = "catalog block lifted";
 const SUSPENSION_LIFTED: &str = "suspension lifted";
 const ACCOUNT_NOT_DELETED: &str = "account not read as deleted";
-const OWNER_HIDDEN: &str = "owner hidden";
+pub(super) const OWNER_HIDDEN: &str = "owner hidden";
 const UNKNOWN_OWNER: &str = "unknown owner";
 
 /// Spec 3.4 step 3.
@@ -125,6 +125,7 @@ pub fn observe(
             source: Source::Observed,
             state: State::Pending,
             deleted_at: None,
+            account_deleted: false,
         })
         .collect()
 }
@@ -333,7 +334,8 @@ fn recording_kept(
 /// suspension stand ([`all_lifted`]), `hash` is in no listing and not
 /// blocked, and its owner record names `sub`. Moderation keeps a blocked
 /// hash while its block stands (decision 3), so only a scope-`hash`
-/// request deletes one.
+/// request deletes one. The account check's, of either scope: only while
+/// the account is deleted.
 fn operator_kept(
     snapshot: &Snapshot,
     view: &View,
@@ -342,6 +344,9 @@ fn operator_kept(
     r: &OperatorRequest,
 ) -> Option<&'static str> {
     let moderation = &snapshot.moderation;
+    if r.account_deleted && !moderation.deleted.contains(canonical_subject(sub)) {
+        return Some(ACCOUNT_NOT_DELETED);
+    }
     match r.scope {
         Scope::Hash => (!moderation.blocked.contains(hash)).then_some(BLOCK_LIFTED),
         Scope::Subject => {
@@ -363,7 +368,7 @@ fn operator_kept(
 /// not current and not blocked, unless its owner's catalog is hidden (an operator asking for everything the owner
 /// published lifts that, while the owner's catalog block and suspension
 /// stand, and so does the owner's account being deleted) or its owner is
-/// unknown.
+/// unknown. The account check's, only while its owner's account is deleted.
 fn envelope_kept(
     snapshot: &Snapshot,
     requests: &Requests,
@@ -374,6 +379,9 @@ fn envelope_kept(
 ) -> Option<&'static str> {
     let owner = envelope_owner(r, &snapshot.catalogs);
     let account_deleted = owner.is_some_and(|o| snapshot.moderation.deleted.contains(o));
+    if r.account_deleted && !account_deleted {
+        return Some(ACCOUNT_NOT_DELETED);
+    }
     if !account_deleted && r.superseded_at.saturating_add(GRACE) > now {
         return Some(WITHIN_GRACE);
     }
@@ -418,7 +426,11 @@ pub(super) fn envelope_owner<'a>(
 /// envelope request names its subject and both still stand. With either
 /// lifted, the request holds nothing: a hidden owner's envelopes stay
 /// hidden.
-fn everything_requested(requests: &Requests, moderation: &ModerationView, subject: &str) -> bool {
+pub(super) fn everything_requested(
+    requests: &Requests,
+    moderation: &ModerationView,
+    subject: &str,
+) -> bool {
     requests
         .subjects
         .get(subject)
@@ -573,6 +585,7 @@ mod tests {
                 source: Source::Transition,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             },
         );
     }
@@ -681,6 +694,20 @@ mod tests {
         assert!(view(&s.catalogs, &r, &s.moderation).s.is_empty());
     }
 
+    /// A marked request is due only for a deleted account, of either scope.
+    #[test]
+    fn a_marked_hash_request_needs_a_deleted_account() {
+        let mut s = Snapshot::default();
+        let mut r = Requests::default();
+        s.moderation.blocked.insert(h("a1"));
+        operator(&mut r, U, &h("a1"), Scope::Hash);
+        let key = (U.to_string(), h("a1"));
+        r.operator.get_mut(&key).unwrap().account_deleted = true;
+        assert_eq!(decide(&s, &r).due, []);
+        s.moderation.deleted.insert(U.to_string());
+        assert_eq!(decide(&s, &r).due.len(), 1);
+    }
+
     /// The account check's subject request, of an account that doesn't read
     /// deleted, releases nothing though its catalog block and suspension
     /// stand: its catalog still lists, and its hidden envelopes stay.
@@ -760,6 +787,7 @@ mod tests {
             source: Source::Observed,
             state: State::Pending,
             deleted_at: None,
+            account_deleted: false,
         };
         assert_eq!(
             observe(&s, &r, &v, NOW),

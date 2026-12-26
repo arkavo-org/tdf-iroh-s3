@@ -50,6 +50,21 @@ pub struct Snapshot {
     /// ([`super::accounts::Reader::first`] fills it, when it looks accounts
     /// up).
     pub once_published: BTreeSet<String>,
+    /// Whom its document names, if anyone, for each envelope with objects and
+    /// a request that is `deleted` or a deleted account's
+    /// ([`super::accounts::document_owners`] fills it, when accounts are
+    /// looked up).
+    pub document_owners: BTreeMap<String, Option<StoredBy>>,
+}
+
+/// Whose a stored envelope is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredBy {
+    /// This account, canonical.
+    Account(String),
+    /// Its document's owner metadata, which is no subject: nobody's to
+    /// delete.
+    Unreadable(String),
 }
 
 /// Every deletion request, by the names in its key.
@@ -115,6 +130,7 @@ pub async fn read<O: ObjectStore>(store: &O) -> anyhow::Result<Snapshot> {
         owners,
         envelope_objects,
         once_published: BTreeSet::new(),
+        document_owners: BTreeMap::new(),
     })
 }
 
@@ -649,6 +665,7 @@ mod tests {
                     source: Source::Observed,
                     state: State::Pending,
                     deleted_at: None,
+                    account_deleted: false,
                 })
                 .unwrap(),
             ),
