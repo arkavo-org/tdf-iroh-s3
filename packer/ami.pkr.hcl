@@ -93,6 +93,11 @@ build {
     destination = "/tmp/amazon-cloudwatch-agent.json"
   }
 
+  provisioner "file" {
+    source      = "files/journald-retention.conf"
+    destination = "/tmp/journald-retention.conf"
+  }
+
   provisioner "shell" {
     script          = "scripts/setup-user.sh"
     execute_command = "sudo bash '{{.Path}}'"
