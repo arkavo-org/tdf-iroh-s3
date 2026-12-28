@@ -26,6 +26,20 @@ install -m 644 /tmp/amazon-cloudwatch-agent.json /opt/aws/amazon-cloudwatch-agen
 /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 \
   -c file:/opt/aws/amazon-cloudwatch-agent/etc/tdf-iroh-s3.json
 
+# The journal's age and size on disk. journald reads it at boot. The build
+# fails if another file, read later, overrides a value (the last one wins).
+retention=90-tdf-iroh-s3-retention.conf
+install -d -m 755 /etc/systemd/journald.conf.d
+install -m 644 /tmp/journald-retention.conf "/etc/systemd/journald.conf.d/$retention"
+effective=$(systemd-analyze cat-config systemd/journald.conf)
+for want in MaxRetentionSec=14day MaxFileSec=1day SystemMaxUse=500M; do
+  got=$(grep "^${want%%=*}=" <<<"$effective" | tail -n1 || true)
+  if [ "$got" != "$want" ]; then
+    echo "journald: effective '$got', wanted '$want'" >&2
+    exit 1
+  fi
+done
+
 systemctl daemon-reload
 systemctl enable tdf-iroh-s3.service
 systemctl enable tdf-iroh-s3-cert-sync.service tdf-iroh-s3-cert-sync.timer

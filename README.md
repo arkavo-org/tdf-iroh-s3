@@ -276,6 +276,11 @@ the group with a 90-day retention, so the instance role needs
 `logs:PutLogEvents` and `logs:DescribeLogStreams` on it. Without them the
 node runs as before and the agent logs its own errors.
 
+On the server's disk the journal is kept for at most about 15 days, and up
+to 500 MB (`packer/files/journald-retention.conf`), which can remove lines
+sooner. This covers every unit: lines the agent doesn't ship, SSH logins
+included, exist only there. A stopped server deletes nothing.
+
 Everything the node serves lives in S3, so replacing an instance loses
 nothing, and several nodes can serve one bucket. The data volume only
 stages pushes: keep at least (pushes expected at once +
