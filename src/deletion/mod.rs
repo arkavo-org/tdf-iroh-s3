@@ -152,6 +152,10 @@ pub struct EnvelopeRequest {
     pub state: State,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deleted_at: Option<i64>,
+    /// Asked for, or set pending again, because its owner's account read
+    /// deleted (`accounts`): due only while the account reads deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub account_deleted: bool,
 }
 
 /// `deletion-requests/operator/<sub>/<hash>`: an operator asked for
@@ -329,6 +333,7 @@ mod tests {
             source: Source::Transition,
             state: State::Pending,
             deleted_at: None,
+            account_deleted: false,
         };
         round_trips(
             &envelope,
@@ -344,6 +349,10 @@ mod tests {
             json!({"hash": h("bb"), "owner": "arkavo:u1", "supersededAt": 100,
                    "source": "observed", "state": "deleted", "deletedAt": 200}),
         );
+        envelope.account_deleted = true;
+        let marked = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(marked["accountDeleted"], json!(true));
+        round_trips(&envelope, marked);
 
         let mut operator = OperatorRequest {
             hash: h("cc"),

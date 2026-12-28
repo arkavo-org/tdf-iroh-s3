@@ -313,6 +313,7 @@ fn apply(requests: &mut Requests, stored: &Requests, t: &Transition) {
                     source: Source::Transition,
                     state: State::Pending,
                     deleted_at: None,
+                    account_deleted: false,
                 },
             );
         }
@@ -560,6 +561,7 @@ mod tests {
                 source: Source::Transition,
                 state: State::Pending,
                 deleted_at: None,
+                account_deleted: false,
             }
         );
     }
@@ -612,6 +614,7 @@ mod tests {
             source: Source::Transition,
             state: State::Deleted,
             deleted_at: Some(500),
+            account_deleted: false,
         };
         for (at, state) in [
             (200, State::Deleted),
@@ -629,6 +632,21 @@ mod tests {
                 assert_eq!(envelope.deleted_at, None);
             }
         }
+
+        // A replaced envelope is no longer the account check's to withdraw.
+        let marked = EnvelopeRequest {
+            state: State::Pending,
+            deleted_at: None,
+            account_deleted: true,
+            ..deleted
+        };
+        let mut s = chain("u1", &[(100, &[], &[]), (200, &[], &[])]);
+        s.requests.envelopes.insert(catalog(1), marked);
+        let envelope = &fold(&s, NOW).requests.envelopes[&catalog(1)];
+        assert_eq!(
+            (envelope.superseded_at, envelope.account_deleted),
+            (200, false)
+        );
 
         // Folding what a fold wrote, over the same transitions (a crash
         // before they were deleted), changes nothing.

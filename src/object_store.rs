@@ -181,6 +181,9 @@ pub(crate) mod mem {
         deletes: Vec<String>,
         hooks: HashMap<String, Hook>,
         get_hooks: HashMap<String, Hook>,
+        /// How many [`ObjectStore`] calls were made, and the hook of one.
+        calls: usize,
+        call_hook: Option<(usize, Hook)>,
     }
 
     struct Version {
@@ -276,6 +279,31 @@ pub(crate) mod mem {
             self.state().get_hooks.insert(key.to_string(), Box::new(f));
         }
 
+        /// Run `f` once, just before the `n`th call from now of any
+        /// [`ObjectStore`] method: a write landing at any moment of a run.
+        pub fn on_nth_call(&self, n: usize, f: impl FnOnce(&MemObjects) + Send + 'static) {
+            let mut state = self.state();
+            state.call_hook = Some((state.calls + n, Box::new(f)));
+        }
+
+        /// How many [`ObjectStore`] calls were made.
+        pub fn calls(&self) -> usize {
+            self.state().calls
+        }
+
+        /// Count a call, and run the hook of this one.
+        fn enter(&self) {
+            let mut state = self.state();
+            state.calls += 1;
+            let calls = state.calls;
+            let hook = state.call_hook.take_if(|(at, _)| *at == calls);
+            // The hook writes through `self`, which locks.
+            drop(state);
+            if let Some((_, hook)) = hook {
+                hook(self);
+            }
+        }
+
         /// A put, synchronously, with no injected failure: for seeding and
         /// for hooks.
         pub fn insert(&self, key: &str, body: impl Into<Bytes>) {
@@ -292,6 +320,7 @@ pub(crate) mod mem {
 
     impl ObjectStore for MemObjects {
         async fn list(&self, prefix: &str) -> anyhow::Result<Vec<ObjectInfo>> {
+            self.enter();
             let mut state = self.state();
             state.injected(Op::List, |key| key.starts_with(prefix))?;
             Ok(state
@@ -310,6 +339,7 @@ pub(crate) mod mem {
 
         /// In key order, each key's versions newest first, as S3 lists them.
         async fn list_versions(&self, prefix: &str) -> anyhow::Result<Vec<VersionInfo>> {
+            self.enter();
             let mut state = self.state();
             state.injected(Op::List, |key| key.starts_with(prefix))?;
             Ok(state
@@ -328,6 +358,7 @@ pub(crate) mod mem {
         }
 
         async fn get(&self, key: &str) -> anyhow::Result<Option<Bytes>> {
+            self.enter();
             // Taken out first: the hook writes through `self`, which locks.
             let hook = self.state().get_hooks.remove(key);
             if let Some(hook) = hook {
@@ -339,6 +370,7 @@ pub(crate) mod mem {
         }
 
         async fn get_versioned(&self, key: &str) -> anyhow::Result<Option<(Bytes, String)>> {
+            self.enter();
             let hook = self.state().get_hooks.remove(key);
             if let Some(hook) = hook {
                 hook(self);
@@ -351,12 +383,14 @@ pub(crate) mod mem {
         }
 
         async fn head_owner(&self, key: &str) -> anyhow::Result<Option<Option<String>>> {
+            self.enter();
             let mut state = self.state();
             state.injected(Op::Get, |k| k == key)?;
             Ok(state.current(key).map(|v| v.owner.clone()))
         }
 
         async fn put(&self, key: &str, body: Bytes) -> anyhow::Result<()> {
+            self.enter();
             let mut state = self.state();
             state.injected(Op::Put, |k| k == key)?;
             state.add(key, Some(body), None);
@@ -364,6 +398,7 @@ pub(crate) mod mem {
         }
 
         async fn create(&self, key: &str, body: Bytes) -> anyhow::Result<bool> {
+            self.enter();
             let mut state = self.state();
             state.injected(Op::Put, |k| k == key)?;
             if state.current(key).is_some() {
@@ -374,6 +409,7 @@ pub(crate) mod mem {
         }
 
         async fn create_versioned(&self, key: &str, body: Bytes) -> anyhow::Result<Option<String>> {
+            self.enter();
             let mut state = self.state();
             state.injected(Op::Put, |k| k == key)?;
             if state.current(key).is_some() {
@@ -384,6 +420,7 @@ pub(crate) mod mem {
         }
 
         async fn delete_all_versions(&self, key: &str) -> anyhow::Result<usize> {
+            self.enter();
             let mut state = self.before_delete(key)?;
             let deleted = state.keys.remove(key).map_or(0, |versions| versions.len());
             state.deletes.push(key.to_string());
@@ -395,6 +432,7 @@ pub(crate) mod mem {
             key: &str,
             version_ids: &[String],
         ) -> anyhow::Result<usize> {
+            self.enter();
             let mut state = self.before_delete(key)?;
             let mut deleted = 0;
             if let Some(versions) = state.keys.get_mut(key) {
