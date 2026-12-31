@@ -32,8 +32,8 @@ use std::sync::Arc;
 use tracing::warn;
 
 /// What a chain entity stands for. Explicit, not inferred from whether a
-/// token is held: a chain read back from a stored publish session keeps
-/// its devices but no tokens.
+/// token is held: a publish session stores the person's kind and `sub`
+/// alone, without a token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EntityKind {
@@ -51,8 +51,7 @@ pub struct ChainEntity {
     pub kind: EntityKind,
     /// Bearer token (base64url), which the decision service verifies: the
     /// subject's as they presented it (not sent over AuthZEN), a device's its
-    /// DeviceCheck CWT. `None` in a chain read back from a stored
-    /// publish session.
+    /// DeviceCheck CWT. Never stored with a publish session.
     pub token: Option<String>,
     /// Claims the node asserts for this entity. For the PE these are
     /// extracted from the verified CWT (patreon_user_id, email, sub); for
@@ -363,9 +362,9 @@ impl ConnectAuthzClient {
 /// alone (environment category, `arkavo_device_token`), then the
 /// environment's allowlisted claims. The platform verifies each token itself
 /// and binds a device to the person by `iss` and `arkavo_account_id`; a
-/// device without a token (a chain read back from a publish session) is not
-/// sent, since the platform would deny a device it can't bind, and with it
-/// the whole chain. A person without a token can't be asked about.
+/// device without a token is not sent, since the platform would deny a
+/// device it can't bind, and with it the whole chain. A person without a
+/// token can't be asked about.
 fn platform_chain(pe: &ChainEntity, chain: &[ChainEntity]) -> Result<Value> {
     let person = pe
         .token
@@ -1517,8 +1516,8 @@ mod tests {
         assert_eq!(body["context"]["device"]["token"], "device-cwt");
     }
 
-    /// A chain read back from a stored publish session has no tokens: its
-    /// devices go without one, and arks drops them (arkavo-rs#97).
+    /// A device entity without a token is sent without the `token` field, and
+    /// arks drops it (arkavo-rs#97).
     #[test]
     fn authzen_device_without_a_token_has_no_token_field() {
         let mut stored = device("arkavo:u1", "cGhvbmUta2lk");

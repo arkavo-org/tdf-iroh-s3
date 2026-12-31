@@ -51,9 +51,9 @@ pub fn check_devices(devices: usize) -> Result<(), (StatusCode, &'static str)> {
 /// tdf-iroh-s3#51). The whole `arkavo_patreon` claim is forwarded too, for
 /// the transition (the AuthZEN client allowlists its fields), `iss` so the
 /// platform can pin the issuer, and `patreon_user_id` / `email` as the ERS's
-/// lookup keys. Those claims go only over AuthZEN and into a publish
-/// session; the OpenTDF client sends `token` instead, as it was presented. It
-/// is never stored.
+/// lookup keys. Those claims go only over AuthZEN; the OpenTDF client sends
+/// `token` instead, as it was presented. A publish session stores the
+/// person's `sub` alone, never the other claims or the token.
 pub fn subject_entity(pe: &VerifiedClaims, token: Option<&str>) -> ChainEntity {
     let mut claims = serde_json::Map::new();
     claims.insert("sub".into(), pe.sub.clone().into());
