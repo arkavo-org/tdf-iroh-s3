@@ -1,4 +1,3 @@
-pub mod assertion;
 pub mod attributes;
 pub mod structure;
 
@@ -20,7 +19,6 @@ pub fn validate_blob(data: &[u8], config: &ValidationConfig) -> Result<opentdf::
 /// 0. Size: at most `max_blob_bytes`
 /// 1. Structure: verify it's a valid TDF (ZIP with manifest + payload)
 /// 2. Attributes: check required attributes are present in the policy
-/// 3. Assertion: optionally verify assertion signature against trusted keys
 ///
 /// Returns the parsed manifest so ingest can derive artifacts (extracted
 /// manifest, catalog index) without re-opening the archive.
@@ -39,14 +37,6 @@ pub fn validate_archive<R: Read + Seek>(
     // Step 2: Attribute policy check
     attributes::validate_attributes(&manifest, &config.required_attributes)
         .context("TDF attribute validation failed")?;
-
-    // Step 3: Assertion signature check (optional)
-    assertion::validate_assertion(
-        &manifest,
-        config.assertion.enabled,
-        &config.assertion.trusted_public_keys,
-    )
-    .context("TDF assertion validation failed")?;
 
     Ok(manifest)
 }

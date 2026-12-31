@@ -6,7 +6,6 @@ fn test_ingest_validates_before_accepting() {
     let valid_tdf = create_tdf_with_attribute("https://example.com/attr/storage/value/permanent");
     let config = ValidationConfig {
         required_attributes: vec!["https://example.com/attr/storage/value/permanent".to_string()],
-        assertion: Default::default(),
         ..Default::default()
     };
 
@@ -23,7 +22,6 @@ fn test_ingest_rejects_invalid_blob() {
     let garbage = vec![0u8; 256];
     let config = ValidationConfig {
         required_attributes: vec![],
-        assertion: Default::default(),
         ..Default::default()
     };
 
