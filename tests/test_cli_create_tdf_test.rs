@@ -11,7 +11,6 @@ fn test_create_tdf_with_attribute() {
     use tdf_iroh_s3::validation::validate_blob;
     let config = ValidationConfig {
         required_attributes: vec![attr.to_string()],
-        assertion: Default::default(),
         ..Default::default()
     };
     let result = validate_blob(&tdf_bytes, &config);

@@ -413,7 +413,6 @@ async fn main() -> Result<()> {
         "Required attributes: {:?}",
         config.validation.required_attributes
     );
-    info!("Assertion check: {}", config.validation.assertion.enabled);
 
     // One decision service client, shared by the catalog v2 reads (HTTP)
     // and the publishing decisions (tdf-iroh-s3#35). Built only when one of them uses it, since building

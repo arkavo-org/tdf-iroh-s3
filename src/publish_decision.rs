@@ -35,22 +35,25 @@ pub enum Verdict {
     Unavailable,
 }
 
-/// A chain entity as a publish session stores it: the claims the decision
-/// was asked with, never a token. A session holds a chain only when the
-/// decision service permitted it.
+/// A chain entity as a publish session stores it. A session holds a chain
+/// only when the decision service permitted it, and then only the person's
+/// `sub` ([`stored_chain`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredEntity {
     pub kind: EntityKind,
     pub claims: Value,
 }
 
-/// The chain without its tokens, to store with a publish session.
-pub fn strip_tokens(chain: &[ChainEntity]) -> Vec<StoredEntity> {
+/// What a publish session stores of the chain it was permitted with: the
+/// person, by `sub` alone. A push checks only that a permitted chain is there
+/// and is its subject's, so no other claim, device or token is kept.
+pub fn stored_chain(chain: &[ChainEntity]) -> Vec<StoredEntity> {
     chain
         .iter()
+        .filter(|e| e.is_subject())
         .map(|e| StoredEntity {
             kind: e.kind,
-            claims: e.claims.clone(),
+            claims: serde_json::json!({ "sub": e.claims.get("sub") }),
         })
         .collect()
 }
@@ -259,14 +262,16 @@ mod tests {
     }
 
     #[test]
-    fn stored_chains_keep_kinds_and_drop_tokens() {
+    fn stored_chains_keep_only_the_persons_sub() {
         let mut c = chain();
         c[0].token = Some("secret-cwt".into());
+        c[0].claims["email"] = "a@example.com".into();
+        c[0].claims["arkavo_entitlements"] = serde_json::json!(["https://p.example/x"]);
+        c[0].claims["arkavo_patreon"] = serde_json::json!({ "campaign_id": "1" });
         c[1].token = Some("device-cwt".into());
-        let stored = strip_tokens(&c);
-        let json = serde_json::to_string(&stored).unwrap();
-        assert!(!json.contains("secret-cwt") && !json.contains("device-cwt"));
-        let back: Vec<StoredEntity> = serde_json::from_str(&json).unwrap();
-        assert_eq!(back[1].kind, EntityKind::Device);
+        assert_eq!(
+            serde_json::to_value(stored_chain(&c)).unwrap(),
+            serde_json::json!([{ "kind": "subject", "claims": { "sub": "arkavo:u1" } }])
+        );
     }
 }

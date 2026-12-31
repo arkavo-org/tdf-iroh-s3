@@ -311,8 +311,6 @@ pub struct S3Config {
 pub struct ValidationConfig {
     #[serde(default)]
     pub required_attributes: Vec<String>,
-    #[serde(default)]
-    pub assertion: AssertionConfig,
     /// Pushed blobs larger than this many bytes are refused. Ingest reads
     /// the blob from a file, so memory does not bound this; disk does (see
     /// Deploy in the README).
@@ -329,7 +327,6 @@ impl Default for ValidationConfig {
     fn default() -> Self {
         Self {
             required_attributes: Vec::new(),
-            assertion: AssertionConfig::default(),
             max_blob_bytes: default_max_blob_bytes(),
             max_concurrent_ingests: default_max_concurrent_ingests(),
         }
@@ -345,14 +342,6 @@ pub const DEFAULT_MAX_BLOB_BYTES: u64 = crate::creator_catalog::MAX_PAYLOAD_SIZE
 
 fn default_max_blob_bytes() -> u64 {
     DEFAULT_MAX_BLOB_BYTES
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct AssertionConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub trusted_public_keys: Vec<String>,
 }
 
 /// HTTP tag API (catalog discovery). Disabled unless `[http]` is configured
@@ -485,8 +474,31 @@ impl Config {
     pub fn from_file(path: &PathBuf) -> anyhow::Result<Self> {
         let contents = std::fs::read_to_string(path)?;
         let config: Config = toml::from_str(&contents)?;
+        refuse_assertion_check(&toml::from_str(&contents)?)?;
         Ok(config)
     }
+}
+
+/// Refuse a config that asks for the retired `[validation.assertion]` check.
+/// Ignoring it, as the node does any other retired key, would leave the
+/// operator believing pushes are checked. Only a section that is plainly off
+/// is fine: a table whose `enabled` is absent or the boolean `false`.
+fn refuse_assertion_check(file: &toml::Table) -> anyhow::Result<()> {
+    let off = match file.get("validation").and_then(|v| v.get("assertion")) {
+        None => true,
+        Some(toml::Value::Table(section)) => {
+            matches!(
+                section.get("enabled"),
+                None | Some(toml::Value::Boolean(false))
+            )
+        }
+        Some(_) => false,
+    };
+    anyhow::ensure!(
+        off,
+        "[validation.assertion] is not supported: remove the section or set enabled = false"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -513,6 +525,38 @@ mod tests {
             "account_table = \"t\"",
         ] {
             assert!(parse(&format!("[deletion]\n{wrong}\n")).is_err(), "{wrong}");
+        }
+    }
+
+    /// The retired assertion check stops the node unless it is plainly off.
+    #[test]
+    fn the_retired_assertion_check_is_refused_unless_off() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_path_buf();
+        let load = |rest: &str| {
+            std::fs::write(&path, format!("{S3}{rest}")).unwrap();
+            Config::from_file(&path).map_err(|e| e.to_string())
+        };
+        let section = "[validation]\nrequired_attributes = []\n[validation.assertion]\n";
+        let keys = "trusted_public_keys = [\"/tmp/k.pem\"]\n";
+        for refused in [
+            format!("{section}enabled = true\n{keys}"),
+            format!("{section}enabled = \"true\"\n"),
+            format!("{section}enabled = \"false\"\n"),
+            format!("{section}enabled = 1\n"),
+            "[validation]\nrequired_attributes = []\nassertion = true\n".into(),
+            "[validation]\nrequired_attributes = []\n[[validation.assertion]]\n".into(),
+        ] {
+            let error = load(&refused).unwrap_err();
+            assert!(error.contains("[validation.assertion]"), "{refused}{error}");
+        }
+        for accepted in [
+            String::new(),
+            "[validation]\nrequired_attributes = []\n".into(),
+            section.into(),
+            format!("{section}enabled = false\n{keys}"),
+        ] {
+            assert!(load(&accepted).is_ok(), "{accepted}");
         }
     }
 

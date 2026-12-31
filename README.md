@@ -24,7 +24,6 @@ change between commits; the creator catalog contract is
      `0.payload`
    - Each required attribute is named in the policy's `dataAttributes`, exactly
      (an FQN without `/value/…` accepts any value of that attribute)
-   - Optional assertion signature verification
 3. Valid blobs are stored in S3, keyed by BLAKE3 content hash. Ingest reads
    the blob from a file and streams it to S3; it never holds it in memory.
    It also computes the blob's BAO outboard (the hash tree that lets a peer
@@ -106,10 +105,6 @@ required_attributes = [
 max_blob_bytes = 4294967295
 # Pushes validated and uploaded at once, each with a scratch copy on disk.
 max_concurrent_ingests = 1
-
-[validation.assertion]
-enabled = false
-trusted_public_keys = []
 
 # HTTP API: creator catalogs, ingest confirmation, node identity. Catalog
 # writes need an Arkavo CWT whose subject is the catalog's.

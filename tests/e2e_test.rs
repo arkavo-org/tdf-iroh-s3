@@ -12,7 +12,6 @@ fn test_e2e_valid_tdf_full_pipeline() {
 
     let config = ValidationConfig {
         required_attributes: vec!["https://example.com/attr/storage/value/permanent".to_string()],
-        assertion: Default::default(),
         ..Default::default()
     };
 
@@ -32,7 +31,6 @@ fn test_e2e_reject_non_tdf() {
     let garbage = b"this is not a TDF file at all".to_vec();
     let config = ValidationConfig {
         required_attributes: vec![],
-        assertion: Default::default(),
         ..Default::default()
     };
     let result = validate_blob(&garbage, &config);
@@ -44,7 +42,6 @@ fn test_e2e_reject_wrong_attribute() {
     let tdf_bytes = create_tdf("https://example.com/attr/level/value/public");
     let config = ValidationConfig {
         required_attributes: vec!["https://example.com/attr/storage/value/permanent".to_string()],
-        assertion: Default::default(),
         ..Default::default()
     };
     let result = validate_blob(&tdf_bytes, &config);

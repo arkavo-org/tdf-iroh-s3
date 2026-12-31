@@ -53,7 +53,7 @@ use crate::creator_catalog::{Object, object_from_slice};
 use crate::entity_chain;
 use crate::ownership::{OwnerStore, parse_owner};
 use crate::publish_decision::{
-    PublishDecider, PublishDecisions, StoredEntity, Verdict, log_shadow, strip_tokens,
+    PublishDecider, PublishDecisions, StoredEntity, Verdict, log_shadow, stored_chain,
 };
 
 pub const DEFAULT_PUBLISH_ENTITLEMENT: &str =
@@ -266,7 +266,7 @@ struct SessionRecord {
     endpoint_id: String,
     subject: String,
     expires_at: i64,
-    /// The entity chain the session was decided with, without tokens.
+    /// The person the session was decided for, by `sub` alone.
     /// Present only when the decision service permitted the session, which
     /// is what lets it push in `pdp` (tdf-iroh-s3#44). Absent on records
     /// written before #35, when decisions are local, and when the decision
@@ -532,7 +532,8 @@ struct Session {
     chain: Option<Vec<StoredEntity>>,
 }
 
-/// A live session: its subject, and the chain it was decided with.
+/// A live session: its subject, and the chain it stores (the person's `sub`
+/// alone).
 type HeldSession = (String, Option<Vec<StoredEntity>>);
 
 /// Which iroh endpoints may push, and for whom. Sessions are held in memory
@@ -672,7 +673,8 @@ impl PublishGate {
         self.open_session_with_chain(endpoint, subject, ttl, None)
     }
 
-    /// Open a session that keeps the (token-free) chain it was decided with.
+    /// Open a session that keeps `chain`: the person it was decided for, by
+    /// `sub` alone.
     pub fn open_session_with_chain(
         &self,
         endpoint: EndpointId,
@@ -989,13 +991,10 @@ impl PublishPolicy {
                 (status, "invalid token")
             })?;
         let refuse = |status: StatusCode, reason: &'static str| {
-            warn!(
-                sub = %claims.sub,
-                entitlements = ?claims.arkavo_entitlements,
-                %status,
-                reason,
-                "Publisher refused"
-            );
+            // For a refused session opening, the only line that names the
+            // account, which support needs. Never its entitlements: they name
+            // campaigns and tiers.
+            warn!(sub = %claims.sub, %status, reason, "Publisher refused");
             (status, reason)
         };
         if claims.sub.starts_with("client:") {
@@ -1222,7 +1221,7 @@ async fn open_session<S: ModerationStore>(
         .publisher_with_chain(&s.verifier, &s.gate.moderation, &headers)
         .await
         .map_err(fail)?;
-    let chain = chain.as_deref().map(strip_tokens);
+    let chain = chain.as_deref().map(stored_chain);
     let refuse = |(status, reason): (StatusCode, &'static str)| {
         warn!(sub = %claims.sub, %status, reason, "Publish session refused");
         fail((status, reason))
@@ -3229,7 +3228,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pdp_sessions_store_the_chain_without_tokens_and_pushes_trust_the_session() {
+    async fn pdp_sessions_store_only_the_person_and_pushes_trust_the_session() {
         let (h, pdp) = deciding(PublishDecisions::Pdp);
         let sk = key();
         let ep = sk.public();
@@ -3242,11 +3241,8 @@ mod tests {
         let stored: SessionRecord = h.gate.unseal(&ep, &raw).unwrap();
         let chain = stored.chain.expect("chain stored");
         assert_eq!(
-            chain.iter().map(|e| e.kind).collect::<Vec<_>>(),
-            vec![
-                crate::authz::EntityKind::Subject,
-                crate::authz::EntityKind::Environment
-            ]
+            serde_json::to_value(&chain).unwrap(),
+            serde_json::json!([{ "kind": "subject", "claims": { "sub": "arkavo:u1" } }])
         );
 
         // Another instance reads the session back; the PDP isn't asked again.
@@ -3255,6 +3251,50 @@ mod tests {
         let before = pdp.calls.load(std::sync::atomic::Ordering::SeqCst);
         assert!(other.authorize_push(1, &"a".repeat(64)).await.is_ok());
         assert_eq!(pdp.calls.load(std::sync::atomic::Ordering::SeqCst), before);
+    }
+
+    /// A refusal's log line gives the account, status and reason, never the
+    /// entitlements.
+    #[tokio::test]
+    async fn a_refused_publisher_is_logged_without_entitlements() {
+        #[derive(Clone, Default)]
+        struct Lines(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for (answer, reason) in [
+            (DENY, "publishing not permitted"),
+            (DOWN, "decision service unavailable"),
+        ] {
+            let (h, pdp) = deciding(PublishDecisions::Pdp);
+            set(&pdp, answer);
+            let sk = key();
+            let tok = creator("arkavo:refused-account");
+            let lines = Lines::default();
+            let writer = lines.clone();
+            let logs = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish();
+            let guard = tracing::subscriber::set_default(logs);
+            let (status, _) =
+                call(&h.app, "POST", "/publish/sessions", &tok, signed(&sk, &tok)).await;
+            drop(guard);
+            assert!(status.is_client_error() || status.is_server_error());
+            let logged_status = format!("status={status}");
+            let log = String::from_utf8(lines.0.lock().unwrap().clone()).unwrap();
+            assert!(log.contains("Publisher refused"), "{log}");
+            assert!(log.contains(reason), "{log}");
+            assert!(log.contains(&logged_status), "{log}");
+            assert!(log.contains("sub=arkavo:refused-account"), "{log}");
+            assert!(!log.contains("/attr/"), "{log}");
+        }
     }
 
     #[tokio::test]
